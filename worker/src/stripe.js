@@ -109,6 +109,72 @@ export async function issueFromSession(session, env) {
   return { key, record };
 }
 
+// ── Key e-mail (Resend) ───────────────────────────────────────────────────────
+// Sent once per key, after it is issued. Optional: without RESEND_API_KEY the
+// thank-you page is the only delivery. A temporary failure throws, so the
+// webhook answers 500 and Stripe re-delivers; a permanent one (bad address,
+// unverified domain) is recorded and not retried.
+
+const RESEND_API = 'https://api.resend.com/emails';
+const SITE_FROM = 'Send to AI <keys@sendtoai.dev>';
+
+export function keyEmail(record, thanksUrl) {
+  const team = record.activation_limit >= TEAM_ACTIVATIONS;
+  const plan = team ? 'Team pack' : 'Pro';
+  const text = [
+    `Thank you for buying Send to AI ${plan}.`,
+    '',
+    `Your license key: ${record.key}`,
+    '',
+    'Activate it:',
+    '  1. In VS Code press Ctrl+Shift+P (Cmd+Shift+P on Mac).',
+    '  2. Run "Send to AI: Enter License Key" and paste the key.',
+    '',
+    `It works on up to ${record.activation_limit} machines. Keep this email: it is your copy of the key.`,
+    `Your key page: ${thanksUrl}`,
+    '',
+    'Questions or a refund (30 days, no questions): reply to this email or write to support@sendtoai.dev.',
+  ].join('\n');
+  const html = `<!DOCTYPE html><html><body style="font:16px/1.5 system-ui,sans-serif;color:#1a1a1a;max-width:560px">
+<p>Thank you for buying Send to AI ${plan}.</p>
+<p>Your license key:</p>
+<p style="font:20px ui-monospace,Consolas,monospace;background:#f3f3f6;border:1px solid #ddd;border-radius:8px;padding:12px;word-break:break-all">${esc(record.key)}</p>
+<p><b>Activate it:</b> in VS Code press <b>Ctrl+Shift+P</b> (<b>Cmd+Shift+P</b> on Mac), run <b>Send to AI: Enter License Key</b> and paste the key.</p>
+<p>It works on up to ${record.activation_limit} machines. Keep this email: it is your copy of the key. Your key page: <a href="${esc(thanksUrl)}">${esc(thanksUrl)}</a></p>
+<p style="color:#666;font-size:14px">Questions or a refund (30 days, no questions): reply to this email or write to support@sendtoai.dev.</p>
+</body></html>`;
+  return { subject: `Your Send to AI ${plan} license key`, text, html };
+}
+
+export async function emailKey(record, env, fetchImpl = fetch) {
+  if (!env.RESEND_API_KEY || !record.email || record.emailed_at || record.email_error) { return 'skipped'; }
+  const origin = env.PUBLIC_ORIGIN ?? 'https://sendtoai-refund-hook.oxainz.workers.dev';
+  const msg = keyEmail(record, `${origin}/thanks?session_id=${record.order_id}`);
+  let res;
+  try {
+    res = await fetchImpl(RESEND_API, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': `sendtoai-key-${record.order_id}`,
+      },
+      body: JSON.stringify({ from: env.EMAIL_FROM ?? SITE_FROM, to: [record.email], reply_to: 'support@sendtoai.dev', ...msg }),
+    });
+  } catch (e) { throw new Error(`send key email: ${e}`); }
+  if (res.ok) {
+    record.emailed_at = new Date().toISOString();
+    await putRecord(env.LICENSES, record);
+    return 'sent';
+  }
+  if (res.status === 429 || res.status >= 500) { throw new Error(`send key email: HTTP ${res.status}`); }
+  let detail = '';
+  try { detail = (await res.json())?.message ?? ''; } catch { /* no body */ }
+  record.email_error = `HTTP ${res.status} ${detail}`.trim().slice(0, 200);
+  await putRecord(env.LICENSES, record);
+  return 'failed';
+}
+
 /** Disable the key bought with a PaymentIntent. Returns 'disabled' | 'already-disabled' | 'not-found'. */
 export async function revokeForPaymentIntent(paymentIntent, env) {
   if (!paymentIntent) { return 'not-found'; }
@@ -125,7 +191,7 @@ function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
-export async function handleStripeWebhook(request, env) {
+export async function handleStripeWebhook(request, env, fetchImpl = fetch) {
   const raw = await request.text();
   if (!(await verifyStripeSignature(env.STRIPE_WEBHOOK_SECRET, raw, request.headers.get('Stripe-Signature')))) {
     return new Response('Invalid signature', { status: 401 });
@@ -139,8 +205,9 @@ export async function handleStripeWebhook(request, env) {
   try {
     if (type === 'checkout.session.completed' || type === 'checkout.session.async_payment_succeeded') {
       const r = await issueFromSession(obj, env);
-      console.log(JSON.stringify({ event: type, session: obj.id, issued: !r.pending, livemode: event.livemode }));
-      return json({ ok: true, issued: !r.pending });
+      const email = r.pending ? 'skipped' : await emailKey(r.record, env, fetchImpl);
+      console.log(JSON.stringify({ event: type, session: obj.id, issued: !r.pending, email, livemode: event.livemode }));
+      return json({ ok: true, issued: !r.pending, ...(email === 'skipped' ? {} : { email }) });
     }
     if (type === 'charge.refunded') {
       // Only a FULL refund revokes the key; a partial refund is a goodwill gesture.

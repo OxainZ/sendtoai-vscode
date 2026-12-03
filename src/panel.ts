@@ -323,7 +323,7 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
 <div class="upgrade-banner" id="upgradeBanner">
   <p id="upgradeMsg">⚡ <strong>Pro feature</strong> — Free tier is limited to 50 files.<br>
   Upgrade for unlimited files, presets, and git diff mode.</p>
-  <button class="btn-upgrade" data-act="openUrl" data-arg="https://sendtoai.lemonsqueezy.com/checkout/buy/e8764352-b784-409e-8d59-c44fd9aad90c">Upgrade to Pro →</button>
+  <button class="btn-upgrade" data-act="openUrl" data-arg="https://buy.stripe.com/fZu6oI9CBdUI5Ja0hAbV600">Upgrade to Pro →</button>
   <button class="btn-upgrade" style="margin-top:6px;background:#444;" data-act="send" data-arg="enterLicenseKey">Already have a key? Activate it →</button>
 </div>
 

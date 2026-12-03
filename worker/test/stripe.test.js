@@ -135,3 +135,68 @@ test('thank-you page: shows the key once issued, waits politely before, rejects 
   assert.equal(bad.status, 404);
   assert.equal((await bad.text()).includes('<script>'), false);
 });
+
+import { emailKey, keyEmail, handleStripeWebhook } from '../src/stripe.js';
+
+function resend(status = 200, body = { id: 'em_1' }) {
+  const calls = [];
+  const fetchImpl = async (url, init) => { calls.push({ url, init, body: JSON.parse(init.body) }); return new Response(JSON.stringify(body), { status }); };
+  return { calls, fetchImpl };
+}
+async function signedWebhook(e, event, fetchImpl) {
+  const body = JSON.stringify(event);
+  const res = await handleStripeWebhook(new Request('https://x/stripe/webhook', { method: 'POST', body, headers: { 'Stripe-Signature': stripeHeader(body) } }), e, fetchImpl);
+  return { status: res.status, body: await res.json() };
+}
+
+test('key e-mail: sent once with the key, to the buyer, idempotent per order', async () => {
+  const e = env({ RESEND_API_KEY: 're_test' });
+  const api = resend();
+  const first = await signedWebhook(e, { type: 'checkout.session.completed', data: { object: paidSession() } }, api.fetchImpl);
+  assert.deepEqual(first.body, { ok: true, issued: true, email: 'sent' });
+  const [call] = api.calls;
+  assert.equal(call.url, 'https://api.resend.com/emails');
+  assert.equal(call.init.headers.Authorization, 'Bearer re_test');
+  assert.equal(call.init.headers['Idempotency-Key'], `sendtoai-key-${SID}`);
+  assert.deepEqual(call.body.to, ['buyer@example.com']);
+  const key = await keyForSession('keygen', SID);
+  assert.ok(call.body.text.includes(key) && call.body.html.includes(key));
+  assert.match(call.body.subject, /Pro license key/);
+
+  const again = await signedWebhook(e, { type: 'checkout.session.completed', data: { object: paidSession() } }, api.fetchImpl);
+  assert.equal(again.body.issued, true);
+  assert.equal(api.calls.length, 1, 'a re-delivered webhook never sends a second email');
+});
+
+test('key e-mail: temporary failure → 500 and retried; permanent failure recorded, not retried; off without a key', async () => {
+  const e = env({ RESEND_API_KEY: 're_test' });
+  const down = await signedWebhook(e, { type: 'checkout.session.completed', data: { object: paidSession() } }, resend(503).fetchImpl);
+  assert.equal(down.status, 500, 'Stripe will re-deliver');
+  const key = await keyForSession('keygen', SID);
+  assert.equal((await getRecord(e.LICENSES, key)).emailed_at, undefined);
+  const retry = await signedWebhook(e, { type: 'checkout.session.completed', data: { object: paidSession() } }, resend().fetchImpl);
+  assert.equal(retry.body.email, 'sent');
+
+  const e2 = env({ RESEND_API_KEY: 're_test' });
+  const bad = await signedWebhook(e2, { type: 'checkout.session.completed', data: { object: paidSession() } }, resend(422, { message: 'Invalid `to` field' }).fetchImpl);
+  assert.equal(bad.status, 200);
+  assert.equal(bad.body.email, 'failed');
+  assert.match((await getRecord(e2.LICENSES, key)).email_error, /422 Invalid/);
+  const api = resend();
+  await signedWebhook(e2, { type: 'checkout.session.completed', data: { object: paidSession() } }, api.fetchImpl);
+  assert.equal(api.calls.length, 0, 'a permanent failure is not retried forever');
+
+  const off = await signedWebhook(env(), { type: 'checkout.session.completed', data: { object: paidSession() } }, async () => { throw new Error('must not call'); });
+  assert.deepEqual(off.body, { ok: true, issued: true });
+});
+
+test('key e-mail wording: Team says Team and 25 machines; HTML escapes the link', () => {
+  const m = keyEmail({ key: 'K', activation_limit: 25, order_id: 'cs_test_x' }, 'https://x/thanks?session_id=cs_test_x&a=<b>');
+  assert.match(m.subject, /Team pack/);
+  assert.match(m.text, /up to 25 machines/);
+  assert.ok(m.html.includes('&lt;b&gt;') && !m.html.includes('<b>&'));
+});
+
+test('emailKey skips records without an email address', async () => {
+  assert.equal(await emailKey({ key: 'K', order_id: 'cs_test_x', activation_limit: 5 }, env({ RESEND_API_KEY: 'r' }), async () => { throw new Error('no'); }), 'skipped');
+});
