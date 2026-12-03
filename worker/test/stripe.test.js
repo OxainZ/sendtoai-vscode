@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import worker from '../src/index.js';
-import { verifyStripeSignature, keyForSession, issueForSession } from '../src/stripe.js';
+import { verifyStripeSignature, keyForSession, issueFromSession, isTeamPurchase } from '../src/stripe.js';
 import { handleLicense, getRecord } from '../src/licenses.js';
 
 const WHSEC = 'whsec_test';
@@ -13,27 +13,23 @@ function memoryKv() {
   const map = new Map();
   return { map, get: async (k) => map.get(k) ?? null, put: async (k, v) => { map.set(k, v); } };
 }
-const env = (over = {}) => ({
-  LICENSES: memoryKv(), KEYGEN_SECRET: 'keygen', STRIPE_SECRET_KEY: 'rk_test', STRIPE_WEBHOOK_SECRET: WHSEC,
-  STRIPE_TEAM_PRICE_IDS: 'price_team', LS_FALLBACK: 'off', ...over,
-});
+const env = (over = {}) => ({ LICENSES: memoryKv(), KEYGEN_SECRET: 'keygen', STRIPE_WEBHOOK_SECRET: WHSEC, LS_FALLBACK: 'off', ...over });
 const stripeHeader = (body, t = Math.floor(Date.now() / 1000)) =>
   `t=${t},v1=${createHmac('sha256', WHSEC).update(`${t}.${body}`).digest('hex')}`;
-
-function stripeApi(session) {
-  const calls = [];
-  const fetchImpl = async (url, init) => {
-    calls.push(url);
-    assert.equal(init.headers.Authorization, 'Bearer rk_test');
-    return Response.json(session);
-  };
-  return { calls, fetchImpl };
-}
 const paidSession = (over = {}) => ({
-  id: SID, status: 'complete', payment_status: 'paid', livemode: false, created: 1796000000,
-  payment_intent: 'pi_1', customer_details: { email: 'buyer@example.com' },
-  line_items: { data: [{ price: { id: 'price_pro' }, quantity: 1 }] }, ...over,
+  id: SID, object: 'checkout.session', status: 'complete', payment_status: 'paid', livemode: false, created: 1796000000,
+  currency: 'usd', amount_subtotal: 1499, payment_intent: 'pi_1', customer_details: { email: 'buyer@example.com' }, ...over,
 });
+
+async function webhook(e, event) {
+  const body = JSON.stringify(event);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('the Stripe path must never call out'); };
+  try {
+    const res = await worker.fetch(new Request('https://x/stripe/webhook', { method: 'POST', body, headers: { 'Stripe-Signature': stripeHeader(body) } }), e);
+    return { status: res.status, body: await res.json() };
+  } finally { globalThis.fetch = realFetch; }
+}
 
 test('Stripe signature: valid, tampered, wrong secret, too old, extra v1 values', async () => {
   const body = '{"type":"x"}';
@@ -54,15 +50,20 @@ test('derived key has the extension\'s format and is stable per session', async 
   assert.notEqual(a, await keyForSession('keygen', 'cs_test_other'));
 });
 
+test('Team is decided from the original USD price, whatever currency the buyer paid in', () => {
+  assert.equal(isTeamPurchase({ currency: 'usd', amount_subtotal: 1499 }), false);
+  assert.equal(isTeamPurchase({ currency: 'usd', amount_subtotal: 3900 }), true);
+  assert.equal(isTeamPurchase({ currency: 'eur', amount_subtotal: 3600, currency_conversion: { source_currency: 'usd', amount_subtotal: 3900 } }), true);
+  assert.equal(isTeamPurchase({ currency: 'jpy', amount_subtotal: 230000, currency_conversion: { source_currency: 'usd', amount_subtotal: 1499 } }), false, 'a big yen number is still Pro');
+  assert.equal(isTeamPurchase({ currency: 'eur', amount_subtotal: 9999 }), false, 'unknown currency never upgrades');
+});
+
 test('a paid session issues one key; the extension can activate it with no Lemon Squeezy at all', async () => {
   const e = env();
-  const api = stripeApi(paidSession());
-  const r = await issueForSession(SID, e, api.fetchImpl);
+  const r = await issueFromSession(paidSession(), e);
   assert.equal(r.record.activation_limit, 5);
   assert.equal(r.record.product_id, 926714);
-  const again = await issueForSession(SID, e, api.fetchImpl);
-  assert.equal(again.key, r.key);
-  assert.equal(api.calls.length, 1, 'second call is served from the store');
+  assert.equal((await issueFromSession(paidSession(), e)).key, r.key, 're-delivery returns the same key');
 
   const res = await handleLicense('activate', new Request('https://x/v1/licenses/activate', {
     method: 'POST', body: JSON.stringify({ license_key: r.key, instance_name: 'laptop-1' }),
@@ -72,32 +73,18 @@ test('a paid session issues one key; the extension can activate it with no Lemon
   assert.equal(body.meta.product_id, 926714);
 });
 
-test('Team price gives 25 activations; unpaid session issues nothing', async () => {
+test('Team purchase gives 25 activations; unpaid session issues nothing; bad ids are refused', async () => {
   const e = env();
-  const team = await issueForSession(SID, e, stripeApi(paidSession({ line_items: { data: [{ price: { id: 'price_team' } }] } })).fetchImpl);
-  assert.equal(team.record.activation_limit, 25);
-
+  assert.equal((await issueFromSession(paidSession({ amount_subtotal: 3900 }), e)).record.activation_limit, 25);
   const e2 = env();
-  const r = await issueForSession(SID, e2, stripeApi(paidSession({ payment_status: 'unpaid' })).fetchImpl);
-  assert.equal(r.pending, true);
+  assert.equal((await issueFromSession(paidSession({ payment_status: 'unpaid' }), e2)).pending, true);
   assert.equal(e2.LICENSES.map.size, 0);
-  await assert.rejects(() => issueForSession('cs_evil/../x', e2, stripeApi(paidSession()).fetchImpl), /bad session id/);
+  await assert.rejects(() => issueFromSession(paidSession({ id: 'cs_evil/../x' }), e2), /bad session id/);
 });
-
-async function webhook(e, event, fetchImpl) {
-  const body = JSON.stringify(event);
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = fetchImpl ?? (async () => { throw new Error('no network in tests'); });
-  try {
-    const res = await worker.fetch(new Request('https://x/stripe/webhook', { method: 'POST', body, headers: { 'Stripe-Signature': stripeHeader(body) } }), e);
-    return { status: res.status, body: await res.json() };
-  } finally { globalThis.fetch = realFetch; }
-}
 
 test('webhook: checkout completes → key; full refund and dispute disable it; partial refund does not', async () => {
   const e = env();
-  const api = stripeApi(paidSession());
-  const done = await webhook(e, { type: 'checkout.session.completed', livemode: false, data: { object: { id: SID } } }, api.fetchImpl);
+  const done = await webhook(e, { type: 'checkout.session.completed', livemode: false, data: { object: paidSession() } });
   assert.deepEqual(done, { status: 200, body: { ok: true, issued: true } });
   const key = await keyForSession('keygen', SID);
 
@@ -110,38 +97,41 @@ test('webhook: checkout completes → key; full refund and dispute disable it; p
   assert.equal((await getRecord(e.LICENSES, key)).disabled, true);
 
   const e2 = env();
-  await webhook(e2, { type: 'checkout.session.completed', data: { object: { id: SID } } }, api.fetchImpl);
+  await webhook(e2, { type: 'checkout.session.completed', data: { object: paidSession() } });
   const dispute = await webhook(e2, { type: 'charge.dispute.created', data: { object: { payment_intent: 'pi_1' } } });
   assert.equal(dispute.body.status, 'disabled');
+
+  const delayed = env();
+  const first = await webhook(delayed, { type: 'checkout.session.completed', data: { object: paidSession({ payment_status: 'unpaid' }) } });
+  assert.equal(first.body.issued, false, 'bank transfer etc.: wait for async_payment_succeeded');
+  const later = await webhook(delayed, { type: 'checkout.session.async_payment_succeeded', data: { object: paidSession() } });
+  assert.equal(later.body.issued, true);
 });
 
-test('webhook: bad signature 401; Stripe API failure 500 so Stripe retries; unknown events ignored', async () => {
+test('webhook: bad signature 401; missing secret 500 so Stripe retries; unknown events ignored', async () => {
   const e = env();
   const bad = await worker.fetch(new Request('https://x/stripe/webhook', { method: 'POST', body: '{}', headers: { 'Stripe-Signature': 't=1,v1=00' } }), e);
   assert.equal(bad.status, 401);
-  const fail = await webhook(e, { type: 'checkout.session.completed', data: { object: { id: SID } } }, async () => new Response('x', { status: 500 }));
-  assert.equal(fail.status, 500);
+  const noKeygen = await webhook(env({ KEYGEN_SECRET: undefined }), { type: 'checkout.session.completed', data: { object: paidSession() } });
+  assert.equal(noKeygen.status, 500);
   const other = await webhook(e, { type: 'customer.created', data: { object: {} } });
   assert.deepEqual(other.body, { ok: true, ignored: 'customer.created' });
 });
 
-test('thank-you page shows the key, escapes nothing unsafe, and handles pending and bad links', async () => {
+test('thank-you page: shows the key once issued, waits politely before, rejects bad links', async () => {
   const e = env();
-  const realFetch = globalThis.fetch;
-  try {
-    globalThis.fetch = stripeApi(paidSession()).fetchImpl;
-    const res = await worker.fetch(new Request(`https://x/thanks?session_id=${SID}`), e);
-    const html = await res.text();
-    assert.equal(res.status, 200);
-    assert.ok(html.includes(await keyForSession('keygen', SID)));
-    assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  const before = await worker.fetch(new Request(`https://x/thanks?session_id=${SID}`), e);
+  assert.equal(before.status, 202);
+  assert.match(await before.text(), /http-equiv="refresh"/);
 
-    globalThis.fetch = stripeApi(paidSession({ id: 'cs_test_zz', payment_status: 'unpaid' })).fetchImpl;
-    const pending = await worker.fetch(new Request('https://x/thanks?session_id=cs_test_zz'), e);
-    assert.equal(pending.status, 202);
+  await issueFromSession(paidSession(), e);
+  const res = await worker.fetch(new Request(`https://x/thanks?session_id=${SID}`), e);
+  const html = await res.text();
+  assert.equal(res.status, 200);
+  assert.ok(html.includes(await keyForSession('keygen', SID)));
+  assert.equal(res.headers.get('Cache-Control'), 'no-store');
 
-    const bad = await worker.fetch(new Request('https://x/thanks?session_id=<script>'), e);
-    assert.equal(bad.status, 404);
-    assert.equal((await bad.text()).includes('<script>'), false);
-  } finally { globalThis.fetch = realFetch; }
+  const bad = await worker.fetch(new Request('https://x/thanks?session_id=<script>'), e);
+  assert.equal(bad.status, 404);
+  assert.equal((await bad.text()).includes('<script>'), false);
 });

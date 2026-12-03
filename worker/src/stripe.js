@@ -5,17 +5,18 @@
 //   - GET /thanks?session_id=…  → the buyer's key, shown right after paying
 //   - charge.refunded (full) / charge.dispute.created     → disable the key
 //
-// The key is DERIVED from the Checkout Session id (HMAC with KEYGEN_SECRET), so
-// the webhook and the thank-you page always arrive at the same key no matter
-// which runs first, and re-delivered webhooks change nothing.
+// Everything comes from the signed webhook, so no Stripe API key is stored
+// here. The key is DERIVED from the Checkout Session id (HMAC with
+// KEYGEN_SECRET): re-delivered webhooks change nothing, and the thank-you page
+// can find the key from the session id in its URL.
 //
-// Secrets: STRIPE_SECRET_KEY (restricted key: Checkout Sessions read),
-//          STRIPE_WEBHOOK_SECRET (whsec_…), KEYGEN_SECRET (long random string)
-// Var:     STRIPE_TEAM_PRICE_IDS  comma-separated price ids sold as the Team pack
+// Secrets: STRIPE_WEBHOOK_SECRET (whsec_…), KEYGEN_SECRET (long random string)
+// Var:     TEAM_MIN_USD_CENTS  a purchase worth at least this much (before
+//          discounts, in the original USD price) is the Team pack. Default 3000:
+//          Pro is $14.99, Team is $39.
 
 import { getRecord, putRecord, PRODUCT_ID } from './licenses.js';
 
-const STRIPE_API = 'https://api.stripe.com/v1';
 const SIGNATURE_TOLERANCE_S = 300;
 export const PRO_ACTIVATIONS = 5;
 export const TEAM_ACTIVATIONS = 25;
@@ -54,42 +55,47 @@ export async function keyForSession(secret, sessionId) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
-async function stripeGet(path, env, fetchImpl) {
-  if (!env.STRIPE_SECRET_KEY) { throw new Error('STRIPE_SECRET_KEY secret is not set'); }
-  const res = await fetchImpl(`${STRIPE_API}${path}`, { headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` } });
-  if (!res.ok) { throw new Error(`stripe GET ${path.split('?')[0]}: HTTP ${res.status}`); }
-  return res.json();
+// The Team pack is the $39 price, Pro the $14.99 one. With adaptive pricing the
+// buyer may pay in their own currency; currency_conversion keeps the original
+// USD figures, so the decision never depends on exchange rates.
+export function isTeamPurchase(session, env = {}) {
+  const conv = session.currency_conversion;
+  const currency = String(conv?.source_currency ?? session.currency ?? '').toLowerCase();
+  const subtotal = conv?.amount_subtotal ?? session.amount_subtotal;
+  const threshold = Number(env.TEAM_MIN_USD_CENTS ?? 3000);
+  return currency === 'usd' && typeof subtotal === 'number' && subtotal >= threshold;
 }
 
-function activationLimit(session, env) {
-  const team = new Set(String(env.STRIPE_TEAM_PRICE_IDS ?? '').split(',').map(s => s.trim()).filter(Boolean));
-  const items = session.line_items?.data ?? [];
-  return items.some(i => team.has(i.price?.id)) ? TEAM_ACTIVATIONS : PRO_ACTIVATIONS;
+const SESSION_RE = /^cs_(test|live)_[A-Za-z0-9]+$/;
+
+/** The record for a session, if its key has been issued. */
+export async function findForSession(sessionId, env) {
+  if (!SESSION_RE.test(sessionId ?? '')) { return null; }
+  const key = await keyForSession(env.KEYGEN_SECRET, sessionId);
+  const record = await getRecord(env.LICENSES, key);
+  return record ? { key, record } : null;
 }
 
 /**
- * Issue (or find) the key for a Checkout Session. Always re-reads the session
- * from Stripe, so a forged or stale payload can never mint a key.
- * Returns { key, record } or { pending: true } while payment is not complete.
+ * Issue (or find) the key for a paid Checkout Session taken from a SIGNED
+ * webhook. Returns { key, record } or { pending: true } while unpaid.
  */
-export async function issueForSession(sessionId, env, fetchImpl = fetch) {
-  if (!/^cs_(test|live)_[A-Za-z0-9]+$/.test(sessionId ?? '')) { throw new Error('bad session id'); }
+export async function issueFromSession(session, env) {
+  if (!SESSION_RE.test(session?.id ?? '')) { throw new Error('bad session id'); }
   if (!env.LICENSES) { throw new Error('LICENSES KV binding is missing'); }
-  const key = await keyForSession(env.KEYGEN_SECRET, sessionId);
-  const existing = await getRecord(env.LICENSES, key);
-  if (existing) { return { key, record: existing }; }
-
-  const session = await stripeGet(`/checkout/sessions/${sessionId}?expand[]=line_items`, env, fetchImpl);
+  const found = await findForSession(session.id, env);
+  if (found) { return found; }
   if (session.status !== 'complete' || session.payment_status !== 'paid') { return { pending: true }; }
 
+  const key = await keyForSession(env.KEYGEN_SECRET, session.id);
   const record = {
     key,
     id: null,
     disabled: false,
-    activation_limit: activationLimit(session, env),
+    activation_limit: isTeamPurchase(session, env) ? TEAM_ACTIVATIONS : PRO_ACTIVATIONS,
     product_id: PRODUCT_ID,
     variant_id: null,
-    order_id: sessionId,
+    order_id: session.id,
     email: session.customer_details?.email ?? null,
     source: 'stripe',
     livemode: session.livemode === true,
@@ -119,7 +125,7 @@ function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
-export async function handleStripeWebhook(request, env, fetchImpl = fetch) {
+export async function handleStripeWebhook(request, env) {
   const raw = await request.text();
   if (!(await verifyStripeSignature(env.STRIPE_WEBHOOK_SECRET, raw, request.headers.get('Stripe-Signature')))) {
     return new Response('Invalid signature', { status: 401 });
@@ -132,7 +138,7 @@ export async function handleStripeWebhook(request, env, fetchImpl = fetch) {
 
   try {
     if (type === 'checkout.session.completed' || type === 'checkout.session.async_payment_succeeded') {
-      const r = await issueForSession(obj.id, env, fetchImpl);
+      const r = await issueFromSession(obj, env);
       console.log(JSON.stringify({ event: type, session: obj.id, issued: !r.pending, livemode: event.livemode }));
       return json({ ok: true, issued: !r.pending });
     }
@@ -172,19 +178,20 @@ ol{padding-left:20px}.muted{color:#666;font-size:14px}</style></head><body>${inn
   return new Response(html, { status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
 }
 
-export async function handleThanks(url, env, fetchImpl = fetch) {
+export async function handleThanks(url, env) {
   const sessionId = url.searchParams.get('session_id') ?? '';
-  if (!/^cs_(test|live)_[A-Za-z0-9]+$/.test(sessionId)) {
+  if (!SESSION_RE.test(sessionId)) {
     return page('Send to AI', '<h1>Link not recognised</h1><p>Email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt and we will send your key.</p>', 404);
   }
   let r;
-  try { r = await issueForSession(sessionId, env, fetchImpl); }
+  try { r = await findForSession(sessionId, env); }
   catch (e) {
     console.error(JSON.stringify({ event: 'thanks', session: sessionId, error: String(e) }));
     return page('Send to AI', '<h1>Almost there</h1><p>We could not load your key just now. Refresh this page in a minute, or email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt.</p>', 503);
   }
-  if (r.pending) {
-    return page('Send to AI', '<h1>Confirming your payment…</h1><p>This page refreshes by itself. Some payment methods take a little longer.</p>', 202, true);
+  if (!r) {
+    // Stripe's webhook usually lands within seconds of the redirect.
+    return page('Send to AI', '<h1>Confirming your payment…</h1><p>This page refreshes by itself; your key appears here in a few seconds. If it has not after a few minutes, email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt.</p>', 202, true);
   }
   const team = r.record.activation_limit >= TEAM_ACTIVATIONS;
   return page('Your Send to AI Pro key', `
