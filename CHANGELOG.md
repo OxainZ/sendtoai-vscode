@@ -3,6 +3,14 @@
 All notable changes to **Send to AI** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [3.16.1] — 2026-12-03
+
+### Changed
+- "Upgrade to Pro" now opens the new Stripe checkout. Stripe is the merchant
+  of record and handles tax and VAT, as Lemon Squeezy did. Your license key is
+  shown on the page right after payment, ready to copy into
+  **Send to AI: Enter License Key**. Existing keys keep working unchanged.
+
 ## [3.16.0] — 2026-12-02
 
 **Your Pro license no longer depends on Lemon Squeezy.** Lemon Squeezy, where

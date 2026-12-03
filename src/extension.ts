@@ -119,6 +119,9 @@ interface StoredActivation {
 // where keys were sold until 2027, is asked only when ours gives no answer.
 const LICENSE_HOST = 'sendtoai-refund-hook.oxainz.workers.dev';
 const LEGACY_LICENSE_HOST = 'api.lemonsqueezy.com';
+// Checkout: Stripe payment link (Managed Payments). After paying, the buyer is
+// sent to the license service's thank-you page, which shows the key.
+const CHECKOUT_URL = 'https://buy.stripe.com/fZu6oI9CBdUI5Ja0hAbV600';
 
 type LicenseFlag = 'valid' | 'activated' | 'deactivated';
 
@@ -838,11 +841,11 @@ export function activate(context: vscode.ExtensionContext) {
     }),
 
     vscode.commands.registerCommand('sendtoai.upgradeToPro', async () => {
-      await vscode.env.openExternal(vscode.Uri.parse('https://sendtoai.lemonsqueezy.com/checkout/buy/e8764352-b784-409e-8d59-c44fd9aad90c'));
-      // Close the purchase→activation gap: the key arrives by email, and the
+      await vscode.env.openExternal(vscode.Uri.parse(CHECKOUT_URL));
+      // Close the purchase→activation gap: the key is shown right after checkout, and the
       // buyer's next step should be one click away, not a Command Palette hunt.
       const pick = await vscode.window.showInformationMessage(
-        'SendToAI: After checkout, your license key arrives by email within a minute.',
+        'SendToAI: After checkout, your license key is shown on the confirmation page. Copy it, then activate it here.',
         'I have my key — activate');
       if (pick) { vscode.commands.executeCommand('sendtoai.enterLicenseKey'); }
     }),

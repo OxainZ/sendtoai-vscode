@@ -161,7 +161,7 @@ Output formats include an **XML** mode tuned for Claude and structured analysis,
 
 - ✅ **Your code stays on your machine** — bundling is 100% local; the only place it goes is the clipboard, and from there to whichever AI *you* paste it into
 - ✅ **No telemetry, no analytics** — the free tier makes zero network calls
-- ✅ **Pro license check is the one exception** — with a key set, the extension verifies it with the Send to AI license service (sendtoai-refund-hook.oxainz.workers.dev, a Cloudflare Worker run by the developer), which may confirm keys bought through Lemon Squeezy with api.lemonsqueezy.com; if the service does not answer, the extension asks Lemon Squeezy directly. What is sent: the key plus an activation name made of your computer's hostname and a random per-install id, cached for 24 hours. Nothing about your code is included. Once verified, Pro keeps working offline with no time limit
+- ✅ **Pro license check is the one exception** — with a key set, the extension verifies it with the Send to AI license service (sendtoai-refund-hook.oxainz.workers.dev, a Cloudflare Worker run by the developer). Keys bought through Lemon Squeezy before 2027 may also be checked with api.lemonsqueezy.com until it shuts down on 31 March 2027. What is sent: the key plus an activation name made of your computer's hostname and a random per-install id, cached for 24 hours. Nothing about your code is included. Once verified, Pro keeps working offline with no time limit
 - ✅ **Secrets are never bundled** — `.env*`, private keys and certificates (`.pem`, `.key`, `.p12`…), `.npmrc`/`.netrc`, cloud credential files and Terraform state are always skipped, symlinks are never followed, and files over 1 MB are left out
 - ✅ **0 known vulnerabilities** — dependencies patched and pinned (`npm audit` clean)
 - ✅ **Open source** — audit it yourself
@@ -184,7 +184,7 @@ Output formats include an **XML** mode tuned for Claude and structured analysis,
 - 📝 **How it compares**: [Send to AI vs Repomix vs gitingest](https://dev.to/oxainz/pasting-a-whole-repo-into-chatgpt-or-claude-from-vs-code-send-to-ai-vs-repomix-vs-gitingest-1b9e) (dev.to)
 - 🐛 **Found a bug?** [Open an issue](https://github.com/OxainZ/sendtoai-vscode/issues)
 - 💬 **Need help?** support@sendtoai.dev
-- 💳 **Billing & refunds**: 30-day no-questions refund — email support@sendtoai.dev with your order number. Purchases are processed by Lemon Squeezy, so your receipt and card statement say **"Sold through Link, LLC"**
+- 💳 **Billing & refunds**: 30-day no-questions refund — email support@sendtoai.dev with your order number. Purchases are processed by Stripe as merchant of record (Stripe handles tax and VAT), so your receipt and card statement show **Link**, Stripe's checkout. Your key is shown on the page right after payment
 - ⭐ **Love it?** [Rate it 5 stars](https://marketplace.visualstudio.com/items?itemName=oxainz.sendtoai&ssr=false#review-details)
 
 ## 📄 License
