@@ -19,9 +19,12 @@
 //   POST /v1/licenses/{activate,validate,deactivate}   license service (public)
 //   POST /webhook                                      Lemon Squeezy webhook receiver
 //   POST /admin/import                                 copy keys from Lemon Squeezy now
+//   POST /stripe/webhook                               Stripe sales, refunds, disputes (src/stripe.js)
+//   GET  /thanks?session_id=…                          buyer's key after a Stripe checkout
 // Cron: the same import runs once a day while Lemon Squeezy is alive.
 
 import { handleLicense, importFromLemonSqueezy, markDisabled } from './licenses.js';
+import { handleStripeWebhook, handleThanks } from './stripe.js';
 
 const LS_API = 'https://api.lemonsqueezy.com/v1';
 
@@ -96,6 +99,8 @@ export default {
     if (request.method === 'GET' && url.pathname === '/') {
       return new Response('sendtoai license service is up.', { status: 200 });
     }
+    if (request.method === 'GET' && url.pathname === '/thanks') { return handleThanks(url, env); }
+    if (request.method === 'POST' && url.pathname === '/stripe/webhook') { return handleStripeWebhook(request, env); }
     const license = url.pathname.match(/^\/v1\/licenses\/(activate|validate|deactivate)$/);
     if (request.method === 'POST' && license) {
       try { return await handleLicense(license[1], request, env); }

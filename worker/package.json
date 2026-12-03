@@ -5,7 +5,7 @@
     "type": "module",
     "description": "Cloudflare Worker: license service for Send to AI Pro keys, plus refund revocation",
     "scripts": {
-        "test": "node --test test/index.test.js test/licenses.test.js",
+        "test": "node --test test/index.test.js test/licenses.test.js test/stripe.test.js",
         "deploy": "npx wrangler@4 deploy",
         "tail": "npx wrangler@4 tail"
     },
