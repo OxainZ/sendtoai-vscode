@@ -11,7 +11,7 @@ enabled = true
 # and paste the id it prints below.
 [[kv_namespaces]]
 binding = "LICENSES"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "5947ab98e535479cb5c5983e07e53f9a"
 
 [vars]
 # "on": keys or activations this store has not seen yet are checked with
