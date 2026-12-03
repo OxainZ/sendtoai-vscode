@@ -3,6 +3,22 @@
 All notable changes to **Send to AI** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [3.16.0] — 2026-12-02
+
+**Your Pro license no longer depends on Lemon Squeezy.** Lemon Squeezy, where
+Pro is sold, stops operating on 31 March 2027. Nothing changes for you: the
+same key keeps working on the same machines, with nothing to re-enter.
+
+### Changed
+- License checks go to Send to AI's own license service, which holds every key
+  ever sold. Lemon Squeezy is only asked as a backup while it still exists.
+- A verified license now works offline with no time limit. The 14-day warning
+  and the 90-day cut-off are gone.
+
+### Fixed
+- A license server that is down, retired or answering with an error page can
+  no longer be mistaken for "this key is invalid".
+
 ## [3.15.3] — 2026-11-02
 
 ### Changed

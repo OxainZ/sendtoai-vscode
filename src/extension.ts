@@ -20,11 +20,11 @@ const PRODUCT_IDS = new Set<number>([926714]);
 const isOurProduct = (id: unknown): boolean =>
   typeof id === 'number' && PRODUCT_IDS.has(id);
 const CACHE_TTL_MS        = 24 * 60 * 60 * 1000;
-// Offline grace: a refunded or revoked key is caught at the next online check
-// (24h). These windows only matter when the machine stays offline. 14 days of
-// warnings, then Pro switches off at 90 days until the key is re-verified.
-const WARN_AFTER_MS       = 14 * 24 * 60 * 60 * 1000;
-const HARD_BLOCK_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
+// A refunded or revoked key is caught at the next online check (24h). There is
+// deliberately NO offline cut-off: a key this machine has verified keeps Pro
+// for as long as the license server gives no answer. The server belongs to a
+// payment provider that can be shut down (Lemon Squeezy stops on 2027-03-31),
+// and a buyer must never lose a lifetime purchase because of that.
 const SECRETS_KEY         = 'sendtoai.activation';
 const CACHE_SECRET_KEY    = 'sendtoai.cacheSecret';   // HMAC key for the validity cache (SecretStorage)
 const INSTANCE_UUID_KEY   = 'sendtoai.instanceUuid';  // stable per-install id (globalState, not synced)
@@ -79,7 +79,7 @@ async function getCacheSecret(context: vscode.ExtensionContext): Promise<string 
 // stations and VMs and differs in every WSL/SSH/Codespaces host, each change
 // silently burning one of the 5 activation slots. A UUID generated once per
 // install is stable, and the hostname prefix makes the instance recognisable
-// in the Lemon Squeezy dashboard ("deactivate the old laptop").
+// in the license records ("deactivate the old laptop").
 function getInstanceName(context: vscode.ExtensionContext): string {
   let uuid = context.globalState.get<string>(INSTANCE_UUID_KEY);
   if (!uuid) {
@@ -113,11 +113,33 @@ interface StoredActivation {
 
 // ── HTTP helper ───────────────────────────────────────────────────────────────
 
-function lsPost(path: string, body: object): Promise<any> {
+// Where a license is checked. The first host is our own license service: it
+// holds every key ever sold (same keys, same activation ids), so licensing no
+// longer depends on any payment provider staying in business. Lemon Squeezy,
+// where keys were sold until 2027, is asked only when ours gives no answer.
+const LICENSE_HOST = 'sendtoai-refund-hook.oxainz.workers.dev';
+const LEGACY_LICENSE_HOST = 'api.lemonsqueezy.com';
+
+type LicenseFlag = 'valid' | 'activated' | 'deactivated';
+
+async function lsPost(path: string, body: object, flag: LicenseFlag): Promise<any> {
+  try {
+    const json = await postJson(LICENSE_HOST, path, body, 6000);
+    if (hasVerdict(json, flag)) { return json; }
+  } catch { /* no answer from our service: try the legacy host */ }
+  // The legacy host may only say YES. It does not know keys issued after the
+  // move, so its "not found" must never switch Pro off; anything but a yes is
+  // reported as "no verdict", which keeps whatever this machine last verified.
+  const legacy = await postJson(LEGACY_LICENSE_HOST, path, body, 8000);
+  if (hasVerdict(legacy, flag) && legacy[flag] === true) { return legacy; }
+  throw new Error('No verdict from the license service');
+}
+
+function postJson(hostname: string, path: string, body: object, timeoutMs: number): Promise<any> {
   return new Promise((resolve, reject) => {
     const bodyStr = JSON.stringify(body);
     const req = https.request({
-      hostname: 'api.lemonsqueezy.com',
+      hostname,
       path,
       method: 'POST',
       headers: {
@@ -143,13 +165,22 @@ function lsPost(path: string, body: object): Promise<any> {
       });
     });
     req.on('error', reject);
-    req.setTimeout(8000, () => { req.destroy(); reject(new Error('Timeout')); });
+    req.setTimeout(timeoutMs, () => { req.destroy(); reject(new Error('Timeout')); });
     req.write(bodyStr);
     req.end();
   });
 }
 
 // ── License API ───────────────────────────────────────────────────────────────
+
+// Only a response that carries the license API's own boolean is a verdict on
+// the key. Anything else (a 404/410 page from a retired endpoint, a gateway
+// error body, a redirect notice) says nothing about the buyer and is handled
+// exactly like being offline, so it can never switch Pro off.
+export function hasVerdict(json: unknown, field: 'valid' | 'activated' | 'deactivated'): boolean {
+  return typeof json === 'object' && json !== null &&
+    typeof (json as Record<string, unknown>)[field] === 'boolean';
+}
 
 type ActivateResult =
   | { ok: true;  instanceId: string }
@@ -158,7 +189,11 @@ type ActivateResult =
 async function activateLicense(key: string, context: vscode.ExtensionContext): Promise<ActivateResult | null> {
   try {
     const instanceName = getInstanceName(context);
-    const json = await lsPost('/v1/licenses/activate', { license_key: key, instance_name: instanceName });
+    const json = await lsPost('/v1/licenses/activate', { license_key: key, instance_name: instanceName }, 'activated');
+    if (!hasVerdict(json, 'activated')) {
+      void logLicense(context, 'activate.no-verdict', 'license server answered without a verdict');
+      return null; // same as a network error
+    }
 
     if (json.activated !== true || !isOurProduct(json.meta?.product_id)) {
       const limitReached = typeof json.error === 'string' && json.error.toLowerCase().includes('activation limit');
@@ -173,7 +208,7 @@ async function activateLicense(key: string, context: vscode.ExtensionContext): P
     } catch {
       // Keychain unavailable: release the slot we just took, or every retry
       // would burn another one without anything to show for it.
-      try { await lsPost('/v1/licenses/deactivate', { license_key: key, instance_id: json.instance.id }); } catch { /* best effort */ }
+      try { await lsPost('/v1/licenses/deactivate', { license_key: key, instance_id: json.instance.id }, 'deactivated'); } catch { /* best effort */ }
       void logLicense(context, 'activate.keychain-unavailable', 'activation released; VS Code secret storage is not working on this machine');
       vscode.window.showErrorMessage('SendToAI: VS Code could not store the activation (secret storage unavailable). Pro stays off on this machine until it works.');
       return { ok: false, limitReached: false };
@@ -204,7 +239,11 @@ async function checkLicenseRemote(key: string, context: vscode.ExtensionContext)
     const json = await lsPost('/v1/licenses/validate', {
       license_key: key,
       instance_id: stored.instanceId,
-    });
+    }, 'valid');
+    if (!hasVerdict(json, 'valid')) {
+      void logLicense(context, 'validate.no-verdict', 'license server answered without a verdict');
+      return null; // same as a network error
+    }
 
     if (json.valid !== true || !isOurProduct(json.meta?.product_id)) {
       // Instance no longer exists (secrets from old install, etc.) — re-activate
@@ -287,19 +326,9 @@ async function refreshLicense(
   const remote = await checkLicenseRemote(key, context);
 
   if (remote === null) {
-    // Network error — keep Pro if previously confirmed valid
+    // No verdict (offline, server down or retired): a key this machine has
+    // verified keeps Pro, with no time limit and no nagging.
     if (cache && cache.key === key && cache.valid && !clockRolledBack) {
-      const offlineMs = now - (cache.lastValidAt ?? cache.checkedAt);
-      if (offlineMs > HARD_BLOCK_AFTER_MS) {
-        cachedProStatus = false;
-        return false;
-      }
-      if (offlineMs > WARN_AFTER_MS) {
-        const days = Math.floor(offlineMs / (24 * 60 * 60 * 1000));
-        vscode.window.showWarningMessage(
-          `SendToAI: License hasn't been verified in ${days} days. Connect to the internet to keep Pro access.`
-        );
-      }
       cachedProStatus = true;
       return true;
     }
@@ -842,7 +871,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (oldStr && !LICENSE_RE.test(oldKey)) {
           // Setting was blanked but an activation is stored: does it belong to this key?
           try {
-            const v = await lsPost('/v1/licenses/validate', { license_key: inputKey, instance_id: (JSON.parse(oldStr) as StoredActivation).instanceId });
+            const v = await lsPost('/v1/licenses/validate', { license_key: inputKey, instance_id: (JSON.parse(oldStr) as StoredActivation).instanceId }, 'valid');
             if (v.valid === true) { oldKey = inputKey; }
           } catch { /* offline: fall through to a fresh activation */ }
         }
@@ -862,7 +891,7 @@ export function activate(context: vscode.ExtensionContext) {
           try {
             const old: StoredActivation = JSON.parse(oldStr);
             if (LICENSE_RE.test(oldKey)) {
-              await lsPost('/v1/licenses/deactivate', { license_key: oldKey, instance_id: old.instanceId });
+              await lsPost('/v1/licenses/deactivate', { license_key: oldKey, instance_id: old.instanceId }, 'deactivated');
             }
           } catch { /* offline or already gone — nothing to free */ }
         }
@@ -900,7 +929,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
 
-    // Evidence pack: what to send Lemon Squeezy if a buyer disputes the charge
+    // Evidence pack: what to send the payment provider if a buyer disputes the charge
     // ("an IP address or system log proving the customer used your software").
     vscode.commands.registerCommand('sendtoai.showLicenseActivity', async () => {
       const key = getLicenseKey();
@@ -958,7 +987,7 @@ export function activate(context: vscode.ExtensionContext) {
         const json = await lsPost('/v1/licenses/deactivate', {
           license_key: key,
           instance_id: stored.instanceId,
-        });
+        }, 'deactivated');
         deactivating.dispose();
 
         if (json.deactivated === true) {

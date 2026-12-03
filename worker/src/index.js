@@ -1,6 +1,9 @@
-// sendtoai refund hook — Cloudflare Worker
+// sendtoai license service + refund hook — Cloudflare Worker
 //
-// Lemon Squeezy does NOT disable a license key when its order is refunded or
+// 1. License service (src/licenses.js): answers the extension's activate /
+//    validate / deactivate calls from a KV store holding every key ever sold,
+//    so licenses keep working after Lemon Squeezy shuts down on 2027-03-31.
+// 2. Refund hook: Lemon Squeezy does NOT disable a license key when its order is refunded or
 // charged back (chargebacks are processed as refunds on the seller's behalf).
 // This Worker receives the `order_refunded` webhook, looks up the license keys
 // that belong to that order, and disables them through the main API.
@@ -8,10 +11,17 @@
 // Required secrets (set with `npx wrangler secret put <NAME>`):
 //   LS_WEBHOOK_SECRET  the "Signing secret" you typed when creating the webhook
 //   LS_API_KEY         a Lemon Squeezy API key (Settings » API) — live mode
+//   ADMIN_TOKEN        optional; enables POST /admin/import
+// Binding: LICENSES (KV namespace). Var: LS_FALLBACK ("on" until the shutdown).
 //
 // Endpoints:
-//   GET  /         health check
-//   POST /webhook  Lemon Squeezy webhook receiver
+//   GET  /                                             health check
+//   POST /v1/licenses/{activate,validate,deactivate}   license service (public)
+//   POST /webhook                                      Lemon Squeezy webhook receiver
+//   POST /admin/import                                 copy keys from Lemon Squeezy now
+// Cron: the same import runs once a day while Lemon Squeezy is alive.
+
+import { handleLicense, importFromLemonSqueezy, markDisabled } from './licenses.js';
 
 const LS_API = 'https://api.lemonsqueezy.com/v1';
 
@@ -39,7 +49,7 @@ export async function verifySignature(secret, rawBody, signatureHex) {
 }
 
 /** Disable every license key attached to an order. Returns one result per key. */
-export async function disableKeysForOrder(orderId, apiKey, fetchImpl = fetch) {
+export async function disableKeysForOrder(orderId, apiKey, fetchImpl = fetch, store = undefined) {
   if (!orderId) { throw new Error('missing order id'); }
   if (!apiKey) { throw new Error('LS_API_KEY secret is not set'); }
   const headers = {
@@ -54,6 +64,8 @@ export async function disableKeysForOrder(orderId, apiKey, fetchImpl = fetch) {
 
   const results = [];
   for (const key of data) {
+    // The extension asks this Worker's own store first, so revoke there too.
+    await markDisabled(store, key);
     if (key.attributes?.disabled) { results.push({ id: key.id, status: 'already-disabled' }); continue; }
     const res = await fetchImpl(`${LS_API}/license-keys/${key.id}`, {
       method: 'PATCH',
@@ -82,7 +94,22 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === 'GET' && url.pathname === '/') {
-      return new Response('sendtoai refund hook is up. POST Lemon Squeezy webhooks to /webhook.', { status: 200 });
+      return new Response('sendtoai license service is up.', { status: 200 });
+    }
+    const license = url.pathname.match(/^\/v1\/licenses\/(activate|validate|deactivate)$/);
+    if (request.method === 'POST' && license) {
+      try { return await handleLicense(license[1], request, env); }
+      catch (e) {
+        // 503 = "no verdict": the extension keeps what it last verified.
+        console.error(JSON.stringify({ op: license[1], error: String(e) }));
+        return json({ error: 'License service temporarily unavailable.' }, 503);
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/admin/import') {
+      const given = (request.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
+      if (!env.ADMIN_TOKEN || !timingSafeEqualHex(given, env.ADMIN_TOKEN)) { return new Response('Not found', { status: 404 }); }
+      try { return json({ ok: true, ...(await importFromLemonSqueezy(env)) }); }
+      catch (e) { return json({ ok: false, error: String(e) }, 500); }
     }
     if (request.method !== 'POST' || url.pathname !== '/webhook') {
       return new Response('Not found', { status: 404 });
@@ -109,7 +136,7 @@ export default {
         return json({ ok: false, error: 'dispute payload has no order_id' }, 400);
       }
       try {
-        const results = await disableKeysForOrder(disputedOrder, env.LS_API_KEY);
+        const results = await disableKeysForOrder(disputedOrder, env.LS_API_KEY, fetch, env.LICENSES);
         console.log(JSON.stringify({ event, orderId: disputedOrder, testMode, results }));
         return json({ ok: true, event, orderId: disputedOrder, results });
       } catch (e) {
@@ -127,7 +154,7 @@ export default {
     }
 
     try {
-      const results = await disableKeysForOrder(orderId, env.LS_API_KEY);
+      const results = await disableKeysForOrder(orderId, env.LS_API_KEY, fetch, env.LICENSES);
       console.log(JSON.stringify({ event, orderId, testMode, results }));
       return json({ ok: true, event, orderId, results });
     } catch (e) {
@@ -135,5 +162,14 @@ export default {
       console.error(JSON.stringify({ event, orderId, testMode, error: String(e) }));
       return json({ ok: false, error: String(e) }, 500);
     }
+  },
+
+  // Daily: pick up keys and activations created at Lemon Squeezy since the
+  // last run. Fails harmlessly once Lemon Squeezy is gone; nothing is deleted.
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(importFromLemonSqueezy(env).then(
+      (counts) => console.log(JSON.stringify({ event: 'import', ...counts })),
+      (e) => console.error(JSON.stringify({ event: 'import', error: String(e) })),
+    ));
   },
 };

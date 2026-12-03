@@ -1,11 +1,11 @@
 {
     "name": "sendtoai-refund-hook",
     "private": true,
-    "version": "1.0.0",
+    "version": "2.0.0",
     "type": "module",
-    "description": "Cloudflare Worker: disables Lemon Squeezy license keys when their order is refunded",
+    "description": "Cloudflare Worker: license service for Send to AI Pro keys, plus refund revocation",
     "scripts": {
-        "test": "node --test test/index.test.js",
+        "test": "node --test test/index.test.js test/licenses.test.js",
         "deploy": "npx wrangler@4 deploy",
         "tail": "npx wrangler@4 tail"
     },

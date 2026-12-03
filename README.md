@@ -161,7 +161,7 @@ Output formats include an **XML** mode tuned for Claude and structured analysis,
 
 - ✅ **Your code stays on your machine** — bundling is 100% local; the only place it goes is the clipboard, and from there to whichever AI *you* paste it into
 - ✅ **No telemetry, no analytics** — the free tier makes zero network calls
-- ✅ **Pro license check is the one exception** — with a key set, the extension verifies it against api.lemonsqueezy.com (sends the key plus an activation name made of your computer's hostname and a random per-install id, cached for 24 hours). Nothing about your code is included
+- ✅ **Pro license check is the one exception** — with a key set, the extension verifies it with the Send to AI license service (sendtoai-refund-hook.oxainz.workers.dev, a Cloudflare Worker run by the developer), which may confirm keys bought through Lemon Squeezy with api.lemonsqueezy.com; if the service does not answer, the extension asks Lemon Squeezy directly. What is sent: the key plus an activation name made of your computer's hostname and a random per-install id, cached for 24 hours. Nothing about your code is included. Once verified, Pro keeps working offline with no time limit
 - ✅ **Secrets are never bundled** — `.env*`, private keys and certificates (`.pem`, `.key`, `.p12`…), `.npmrc`/`.netrc`, cloud credential files and Terraform state are always skipped, symlinks are never followed, and files over 1 MB are left out
 - ✅ **0 known vulnerabilities** — dependencies patched and pinned (`npm audit` clean)
 - ✅ **Open source** — audit it yourself
