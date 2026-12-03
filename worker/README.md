@@ -1,58 +1,105 @@
-# sendtoai refund hook
+# sendtoai license service
 
-A 100-line Cloudflare Worker that closes the one gap in Lemon Squeezy's
-licensing: **a refunded or charged-back order keeps a working license key**
-until someone disables it by hand. This Worker does it automatically.
+A Cloudflare Worker that does two jobs:
+
+1. **License service.** Answers the extension's `activate`, `validate` and
+   `deactivate` calls from its own store (Workers KV) of every key ever sold.
+   Same key strings, same activation limits, same instance ids as Lemon
+   Squeezy, in the same JSON shape, so buyers notice nothing when Lemon
+   Squeezy shuts down on **2027-03-31**.
+2. **Refund hook.** Lemon Squeezy does not disable a key when its order is
+   refunded or charged back. The Worker does, at Lemon Squeezy and in its own
+   store.
 
 ```
-Lemon Squeezy ──order_refunded webhook──▶ Worker ──PATCH disabled:true──▶ Lemon Squeezy
+extension ──activate / validate / deactivate──▶ Worker ──KV store
+                                                  │  (unknown key or instance, while LS is alive)
+                                                  └──▶ Lemon Squeezy License API, then remembered
+Lemon Squeezy ──order_refunded / dispute_created──▶ Worker ──disable──▶ Lemon Squeezy + KV store
+daily cron ──▶ Worker ──copy keys and activations──▶ KV store
 ```
 
-The extension needs no change and holds no API key. Only the Worker talks to
-the authenticated API.
+## Upgrade an existing deployment (do this before releasing extension 3.16.0)
 
-## One-time setup
+From this folder:
 
-1. **Deploy** (from this folder):
+```
+npm test
+npx wrangler@4 kv namespace create LICENSES
+```
 
-   ```
-   npm test
-   npx wrangler@4 deploy
-   ```
+Paste the id it prints into `wrangler.toml` (`REPLACE_WITH_KV_NAMESPACE_ID`),
+then:
 
-   Note the URL it prints, e.g. `https://sendtoai-refund-hook.<you>.workers.dev`.
+```
+npx wrangler@4 secret put ADMIN_TOKEN        # any long random string; keep it
+npx wrangler@4 deploy
+```
 
+Copy every existing key into the store and check the numbers against the
+Lemon Squeezy dashboard (Store → Licenses):
+
+```
+curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" https://sendtoai-refund-hook.<you>.workers.dev/admin/import
+```
+
+It answers `{"ok":true,"total":…,"added":…,"disabled":…,"instances":…}`.
+`total` must equal the number of license keys in the dashboard. The same
+import then runs by itself every day at 03:17 UTC.
+
+Check one real key (yours) end to end:
+
+```
+curl -X POST -H "Content-Type: application/json" -d '{"license_key":"<KEY>"}' https://sendtoai-refund-hook.<you>.workers.dev/v1/licenses/validate
+```
+
+## First-time setup
+
+1. Do the upgrade steps above.
 2. **API key**: Lemon Squeezy → Settings → API → *Create API key* (live mode,
-   Test mode toggle OFF). Copy it once, then:
-
-   ```
-   npx wrangler@4 secret put LS_API_KEY
-   ```
-
+   Test mode toggle OFF). Copy it once, then `npx wrangler@4 secret put LS_API_KEY`.
 3. **Webhook**: Lemon Squeezy → Settings → Webhooks → *Add endpoint*:
    - Callback URL: `https://sendtoai-refund-hook.<you>.workers.dev/webhook`
-   - Signing secret: generate a long random string (6–40 chars) and keep it
-   - Events: tick **order_refunded** and **dispute_created**
-   
-   Then store the same string:
+   - Signing secret: a long random string (6–40 chars)
+   - Events: **order_refunded** and **dispute_created**
 
-   ```
-   npx wrangler@4 secret put LS_WEBHOOK_SECRET
-   ```
+   Then `npx wrangler@4 secret put LS_WEBHOOK_SECRET` with the same string.
 
-4. **Test it** with the Test mode toggle ON: create a test webhook with the same
-   URL and secret, buy with the test card `4242 4242 4242 4242`, refund the
-   order, then check the key shows *Disabled* and `npx wrangler@4 tail` shows
-   `"status":"disabled"`.
+## Before 2027-03-31
+
+1. Run `/admin/import` one last time and confirm `total` matches the dashboard.
+2. Back the store up:
+   `npx wrangler@4 kv key list --binding LICENSES --remote` (and export the
+   values with `kv bulk get`), and download the order CSV from Lemon Squeezy.
+3. Set `LS_FALLBACK = "off"` in `wrangler.toml` and deploy. From then on an
+   unknown key gets a firm "not found" instead of "no verdict".
 
 ## Behaviour
 
-- Verifies `X-Signature` (HMAC-SHA256 hex of the raw body) in constant time;
-  anything else gets `401` and is never processed.
-- Only a **full** refund (`status: refunded`) disables keys. Partial refunds are
-  acknowledged and ignored.
-- Any API failure returns `500` so Lemon Squeezy retries (3 attempts).
-- Logs one JSON line per event (visible in `wrangler tail` and the dashboard).
+- **No verdict beats a wrong verdict.** If the store is unreachable, or a key
+  is unknown and Lemon Squeezy cannot be asked, the Worker answers `503`. The
+  extension treats that like being offline and keeps whatever it last verified.
+- The public license endpoints never return a buyer's name or e-mail.
+- The import never deletes a key, never revives an activation that was
+  deactivated here, and only writes records that changed. While it runs, the
+  Lemon Squeezy dashboard remains the place to disable or re-enable a key.
+- Webhooks: `X-Signature` (HMAC-SHA256 hex of the raw body) is verified in
+  constant time; anything else gets `401`. Only a **full** refund disables
+  keys. Any API failure returns `500` so Lemon Squeezy retries (3 attempts).
+- Logs one JSON line per event (`npx wrangler@4 tail`).
 
-Chargebacks arrive the same way: Lemon Squeezy refunds the order on your
-behalf, which fires `order_refunded`.
+## Support tasks
+
+Look a key up, or edit its record (for example `"disabled": true`, or remove an
+entry from `instances` to free a slot):
+
+```
+npx wrangler@4 kv key get  --binding LICENSES --remote "k:<key in lower case>"
+npx wrangler@4 kv key put  --binding LICENSES --remote "k:<key in lower case>" '<json>'
+```
+
+## Not built yet
+
+Issuing keys for sales made through the next payment provider (Stripe Managed
+Payments or another). That needs the provider's sandbox to test against; the
+store and the three endpoints above are already what those keys will use.

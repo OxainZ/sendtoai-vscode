@@ -5,3 +5,19 @@ workers_dev = true
 
 [observability]
 enabled = true
+
+# License store: every key ever sold. Create it once with
+#   npx wrangler@4 kv namespace create LICENSES
+# and paste the id it prints below.
+[[kv_namespaces]]
+binding = "LICENSES"
+id = "5947ab98e535479cb5c5983e07e53f9a"
+
+[vars]
+# "on": keys or activations this store has not seen yet are checked with
+# Lemon Squeezy and remembered. Set to "off" after 2027-03-31.
+LS_FALLBACK = "on"
+
+[triggers]
+# Daily import from Lemon Squeezy (keys sold there until the checkout moves).
+crons = ["17 3 * * *"]

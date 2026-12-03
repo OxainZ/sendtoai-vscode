@@ -55,6 +55,22 @@ test('license cache signature detects tampering and rejects unsigned caches', ()
   assert.equal(cacheIsAuthentic(secret, c), false, 'unsigned cache is never trusted');
 });
 
+const { hasVerdict } = require('../out/extension.js');
+
+test('only a real license API answer counts as a verdict on the key', () => {
+  assert.equal(hasVerdict({ valid: true, meta: { product_id: 926714 } }, 'valid'), true);
+  assert.equal(hasVerdict({ valid: false, error: 'license_key not found.' }, 'valid'), true, 'a refusal is a verdict');
+  assert.equal(hasVerdict({ activated: false, error: 'activation limit' }, 'activated'), true);
+  // What a retired or replaced endpoint would send: never a reason to drop Pro.
+  assert.equal(hasVerdict({ message: 'Not Found' }, 'valid'), false);
+  assert.equal(hasVerdict({ errors: [{ status: '410', title: 'Gone' }] }, 'valid'), false);
+  assert.equal(hasVerdict({ valid: 'false' }, 'valid'), false, 'wrong type is not a verdict');
+  assert.equal(hasVerdict({ valid: true }, 'activated'), false);
+  assert.equal(hasVerdict(null, 'valid'), false);
+  assert.equal(hasVerdict([], 'valid'), false);
+  assert.equal(hasVerdict('gone', 'activated'), false);
+});
+
 const { parseReply, applySearchReplace } = require('../out/reply.js');
 
 test('parseReply: long fences, tilde fences, first-line comment paths', () => {
