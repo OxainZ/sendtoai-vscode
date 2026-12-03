@@ -21,3 +21,12 @@ LS_FALLBACK = "on"
 [triggers]
 # Daily import from Lemon Squeezy (keys sold there until the checkout moves).
 crons = ["17 3 * * *"]
+
+# Strongly consistent store in front of KV (src/store.js).
+[[durable_objects.bindings]]
+name = "LICENSE_STORE"
+class_name = "LicenseStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LicenseStore"]
