@@ -3,6 +3,18 @@
 All notable changes to **Send to AI** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [3.17.0] — 2026-12-03
+
+### Added
+- **One-click activation.** The page you see after buying Pro has
+  **Activate in VS Code**, **Cursor** and **Windsurf** buttons. Click one, confirm,
+  and Pro is on, with nothing to copy or paste. The key is also e-mailed to you.
+
+### Changed
+- When the free tier bundles your 50 most relevant files, the message now has
+  a direct **Get Pro ($14.99 once)** button. The upgrade banner shows the price,
+  what is included, and the Team pack for 5 developers.
+
 ## [3.16.1] — 2026-12-03
 
 ### Changed

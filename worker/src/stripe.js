@@ -126,7 +126,9 @@ export function keyEmail(record, thanksUrl) {
     '',
     `Your license key: ${record.key}`,
     '',
-    'Activate it:',
+    `Activate in one click: open your key page and press "Activate in VS Code" (or Cursor / Windsurf): ${thanksUrl}`,
+    '',
+    'Or by hand:',
     '  1. In VS Code press Ctrl+Shift+P (Cmd+Shift+P on Mac).',
     '  2. Run "Send to AI: Enter License Key" and paste the key.',
     '',
@@ -139,7 +141,8 @@ export function keyEmail(record, thanksUrl) {
 <p>Thank you for buying Send to AI ${plan}.</p>
 <p>Your license key:</p>
 <p style="font:20px ui-monospace,Consolas,monospace;background:#f3f3f6;border:1px solid #ddd;border-radius:8px;padding:12px;word-break:break-all">${esc(record.key)}</p>
-<p><b>Activate it:</b> in VS Code press <b>Ctrl+Shift+P</b> (<b>Cmd+Shift+P</b> on Mac), run <b>Send to AI: Enter License Key</b> and paste the key.</p>
+<p><a href="${esc(thanksUrl)}" style="display:inline-block;padding:10px 18px;border-radius:6px;background:#4f46e5;color:#fff;text-decoration:none;font-weight:600">Open your key page to activate in one click</a></p>
+<p><b>Or by hand:</b> in VS Code press <b>Ctrl+Shift+P</b> (<b>Cmd+Shift+P</b> on Mac), run <b>Send to AI: Enter License Key</b> and paste the key.</p>
 <p>It works on up to ${record.activation_limit} machines. Keep this email: it is your copy of the key. Your key page: <a href="${esc(thanksUrl)}">${esc(thanksUrl)}</a></p>
 <p style="color:#666;font-size:14px">Questions or a refund (30 days, no questions): reply to this email or write to support@sendtoai.dev.</p>
 </body></html>`;
@@ -241,8 +244,18 @@ function page(title, inner, status = 200, refresh = false) {
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:620px;margin:48px auto;padding:0 20px;color:#1a1a1a}
 h1{font-size:26px}code{display:block;font:20px ui-monospace,Consolas,monospace;background:#f3f3f6;border:1px solid #ddd;border-radius:8px;padding:14px;word-break:break-all}
 button{margin-top:10px;font:inherit;padding:8px 16px;border-radius:6px;border:0;background:#4f46e5;color:#fff;cursor:pointer}
-ol{padding-left:20px}.muted{color:#666;font-size:14px}</style></head><body>${inner}</body></html>`;
+ol{padding-left:20px}.muted{color:#666;font-size:14px}
+.btn{display:inline-block;margin:4px 6px 4px 0;padding:10px 16px;border-radius:6px;background:#4f46e5;color:#fff;text-decoration:none;font-weight:600}
+.btn.alt{background:#eef;color:#4f46e5;border:1px solid #c7c7f5}</style></head><body>${inner}</body></html>`;
   return new Response(html, { status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
+}
+
+// Editors that open `<scheme>://oxainz.sendtoai/activate?key=…` in the extension's URI handler.
+const EDITORS = [['vscode', 'VS Code'], ['cursor', 'Cursor'], ['windsurf', 'Windsurf'], ['vscodium', 'VSCodium']];
+export function activateLinks(key) {
+  const q = encodeURIComponent(key);
+  return EDITORS.map(([scheme, name], i) =>
+    `<a class="btn${i ? ' alt' : ''}" href="${scheme}://oxainz.sendtoai/activate?key=${q}">Activate in ${name}</a>`).join(' ');
 }
 
 export async function handleThanks(url, env) {
@@ -265,9 +278,10 @@ export async function handleThanks(url, env) {
 <h1>Thank you! Here is your ${team ? 'Team pack' : 'Pro'} license key</h1>
 <code id="k">${esc(r.key)}</code>
 <button onclick="navigator.clipboard.writeText(document.getElementById('k').textContent).then(()=>this.textContent='Copied')">Copy key</button>
-<h2>Activate it</h2>
-<ol><li>In VS Code press <b>Ctrl+Shift+P</b> (<b>Cmd+Shift+P</b> on Mac).</li>
-<li>Run <b>Send to AI: Enter License Key</b> and paste the key.</li></ol>
+<h2>Activate it in one click</h2>
+<p class="open">${activateLinks(r.key)}</p>
+<p class="muted">Your editor asks you to confirm, then Pro is on. Needs Send to AI 3.17 or later.</p>
+<p>Or by hand: press <b>Ctrl+Shift+P</b> (<b>Cmd+Shift+P</b> on Mac), run <b>Send to AI: Enter License Key</b> and paste the key.</p>
 <p>Works on up to ${r.record.activation_limit} machines. <b>Save this key</b>: bookmark this page or keep it in a password manager.</p>
 <p class="muted">Lost it? Email support@sendtoai.dev with your receipt. 30-day no-questions refund.</p>`);
 }

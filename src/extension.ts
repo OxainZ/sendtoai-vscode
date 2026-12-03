@@ -352,6 +352,13 @@ async function refreshLicense(
   return remote;
 }
 
+/** The license key an activation link carries, or undefined if the link is not one. */
+export function activationKeyFromUri(uri: { path: string; query: string }): string | undefined {
+  if (uri.path !== '/activate') { return undefined; }
+  const key = (new URLSearchParams(uri.query).get('key') ?? '').trim().toUpperCase();
+  return LICENSE_RE.test(key) ? key : undefined;
+}
+
 // Reply parsing lives in src/reply.ts (pure, unit-tested). Re-exported for tests.
 export { extractPathToken, parseFileBlocks } from './reply';
 
@@ -392,6 +399,25 @@ export function activate(context: vscode.ExtensionContext) {
       webviewOptions: { retainContextWhenHidden: true },
     })
   );
+
+  // One-click activation from the purchase page:
+  //   vscode://oxainz.sendtoai/activate?key=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX
+  // (cursor://, windsurf://, vscodium:// reach the same handler). Any web page
+  // can open such a link, so nothing happens without the user's explicit OK.
+  context.subscriptions.push(vscode.window.registerUriHandler({
+    async handleUri(uri: vscode.Uri) {
+      const key = activationKeyFromUri(uri);
+      if (!key) {
+        if (uri.path === '/activate') {
+          vscode.window.showErrorMessage('SendToAI: That activation link has no valid license key. Copy the key from your e-mail and run "Send to AI: Enter License Key".');
+        }
+        return;
+      }
+      const ok = await vscode.window.showInformationMessage(
+        `Activate Send to AI Pro on this machine with key ${key.slice(0, 8)}…?`, { modal: true }, 'Activate');
+      if (ok === 'Activate') { await vscode.commands.executeCommand('sendtoai.enterLicenseKey', key); }
+    },
+  }));
 
   // Validate license in background on startup
   refreshLicense(getLicenseKey(), context).then(
@@ -560,8 +586,11 @@ export function activate(context: vscode.ExtensionContext) {
         void vscode.window.showInformationMessage(
           `\u2705 Copied the ${result.fileCount} most relevant of your ${result.trimmedFrom} files ` +
           `\u00b7 ~${result.tokenEstimate.toLocaleString()} tokens. Pro bundles all of them.`,
-          'See Pro'
-        ).then(pick => { if (pick === 'See Pro') { panel.showUpgradePrompt('files', result.trimmedFrom); } });
+          'Get Pro ($14.99 once)', 'What else is in Pro?'
+        ).then(pick => {
+          if (pick === 'Get Pro ($14.99 once)') { void vscode.commands.executeCommand('sendtoai.upgradeToPro'); }
+          else if (pick) { panel.showUpgradePrompt('files', result.trimmedFrom); }
+        });
       } else {
         vscode.window.showInformationMessage(
           `\u2705 Copied! ${result.fileCount} files \u00b7 ~${result.tokenEstimate.toLocaleString()} tokens`
@@ -845,13 +874,13 @@ export function activate(context: vscode.ExtensionContext) {
       // Close the purchase→activation gap: the key is shown right after checkout, and the
       // buyer's next step should be one click away, not a Command Palette hunt.
       const pick = await vscode.window.showInformationMessage(
-        'SendToAI: After checkout, your license key is shown on the confirmation page. Copy it, then activate it here.',
+        'SendToAI: After checkout, press "Activate in VS Code" on the confirmation page (the key is also e-mailed to you). Or copy the key and activate it here.',
         'I have my key — activate');
       if (pick) { vscode.commands.executeCommand('sendtoai.enterLicenseKey'); }
     }),
 
-    vscode.commands.registerCommand('sendtoai.enterLicenseKey', async () => {
-      const inputKey = await vscode.window.showInputBox({
+    vscode.commands.registerCommand('sendtoai.enterLicenseKey', async (presetKey?: unknown) => {
+      const inputKey = typeof presetKey === 'string' && presetKey ? presetKey : await vscode.window.showInputBox({
         prompt: 'Enter your SendToAI Pro license key',
         placeHolder: 'XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX',
         ignoreFocusOut: true,
