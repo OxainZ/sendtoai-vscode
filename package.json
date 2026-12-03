@@ -244,7 +244,7 @@
         "watch": "tsc -watch -p ./",
         "publish:ovsx": "npx ovsx publish -p $OVSX_TOKEN",
         "test": "npm run compile && node --check media/panel.js && node --test test/bundler.test.cjs test/extension.test.cjs test/panel.test.cjs",
-        "test:worker": "cd worker && node --test test/index.test.js test/licenses.test.js test/stripe.test.js",
+        "test:worker": "cd worker && node --import ./test/support/register.mjs --test test/index.test.js test/licenses.test.js test/stripe.test.js test/store.test.js",
         "lint": "eslint .",
         "test:e2e": "npm run compile && node test/e2e/runTests.cjs",
         "demo:record": "npm run compile && node tools/demo/record.cjs"

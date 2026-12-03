@@ -98,8 +98,35 @@ npx wrangler@4 kv key get  --binding LICENSES --remote "k:<key in lower case>"
 npx wrangler@4 kv key put  --binding LICENSES --remote "k:<key in lower case>" '<json>'
 ```
 
-## Not built yet
+## Stripe (Managed Payments)
 
-Issuing keys for sales made through the next payment provider (Stripe Managed
-Payments or another). That needs the provider's sandbox to test against; the
-store and the three endpoints above are already what those keys will use.
+A sale on a Stripe payment link issues a key; a full refund or a dispute
+disables it. No Stripe API key is stored: everything comes from the signed
+webhook.
+
+- Webhook endpoint: `https://sendtoai-refund-hook.<you>.workers.dev/stripe/webhook`,
+  events `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+  `charge.refunded`, `charge.dispute.created`. Its signing secret goes in
+  `npx wrangler@4 secret put STRIPE_WEBHOOK_SECRET`.
+- `KEYGEN_SECRET`: keys are derived from the Checkout Session id with it.
+  Set once, never change.
+- Payment link → After payment → Don't show confirmation page →
+  `https://sendtoai-refund-hook.<you>.workers.dev/thanks?session_id={CHECKOUT_SESSION_ID}`.
+  Links created by the migration toolkit cannot be edited in the dashboard;
+  create new ones there instead (with "Enable Managed Payments" ticked).
+- Team pack vs Pro is decided by the original USD price: at least
+  `TEAM_MIN_USD_CENTS` (default 3000) is Team, 25 activations; else Pro, 5.
+
+**Going live:** create the same webhook endpoint in live mode and put ITS
+signing secret in `STRIPE_WEBHOOK_SECRET` (that also stops sandbox events from
+being accepted), create the live payment links, and refund any sandbox test
+purchases first so their keys are disabled.
+
+## Storage
+
+Records live in a Durable Object (`LicenseStore`, strongly consistent), with
+a copy of every write in the `LICENSES` KV namespace. KV alone is eventually
+consistent and returned stale records for activate-then-validate. The
+`wrangler kv` commands above read the backup copy; to change a record, edit it
+in KV and it is NOT picked up by the Durable Object, so ask for a support
+endpoint instead of editing by hand.

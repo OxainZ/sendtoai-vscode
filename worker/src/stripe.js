@@ -194,7 +194,7 @@ export async function handleThanks(url, env) {
     return page('Send to AI', '<h1>Confirming your payment…</h1><p>This page refreshes by itself; your key appears here in a few seconds. If it has not after a few minutes, email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt.</p>', 202, true);
   }
   const team = r.record.activation_limit >= TEAM_ACTIVATIONS;
-  return page('Your Send to AI Pro key', `
+  return page(team ? 'Your Send to AI Team pack key' : 'Your Send to AI Pro key', `
 <h1>Thank you! Here is your ${team ? 'Team pack' : 'Pro'} license key</h1>
 <code id="k">${esc(r.key)}</code>
 <button onclick="navigator.clipboard.writeText(document.getElementById('k').textContent).then(()=>this.textContent='Copied')">Copy key</button>
