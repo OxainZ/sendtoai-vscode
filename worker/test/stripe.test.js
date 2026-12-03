@@ -130,6 +130,10 @@ test('thank-you page: shows the key once issued, waits politely before, rejects 
   assert.equal(res.status, 200);
   assert.ok(html.includes(await keyForSession('keygen', SID)));
   assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  const key = await keyForSession('keygen', SID);
+  for (const scheme of ['vscode', 'cursor', 'windsurf']) {
+    assert.ok(html.includes(`href="${scheme}://oxainz.sendtoai/activate?key=${key}"`), `${scheme} activation link`);
+  }
 
   const bad = await worker.fetch(new Request('https://x/thanks?session_id=<script>'), e);
   assert.equal(bad.status, 404);

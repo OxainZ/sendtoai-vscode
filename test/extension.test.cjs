@@ -137,3 +137,16 @@ test('reply parsing stays fast on adversarial input', () => {
   parseReply(evil);
   assert.ok(Date.now() - t0 < 500, 'must not take seconds on long/odd lines');
 });
+
+const { activationKeyFromUri } = require('../out/extension.js');
+
+test('activationKeyFromUri: only /activate with a well-formed key', () => {
+  const K = '7FF228F3-A53B-FDA5-81EE-191E33774CA8';
+  assert.equal(activationKeyFromUri({ path: '/activate', query: `key=${K}` }), K);
+  assert.equal(activationKeyFromUri({ path: '/activate', query: `key=${K.toLowerCase()}` }), K, 'normalised to upper case');
+  assert.equal(activationKeyFromUri({ path: '/activate', query: `key=%20${K}%20` }), K, 'trimmed');
+  assert.equal(activationKeyFromUri({ path: '/other', query: `key=${K}` }), undefined);
+  assert.equal(activationKeyFromUri({ path: '/activate', query: '' }), undefined);
+  assert.equal(activationKeyFromUri({ path: '/activate', query: 'key=not-a-key' }), undefined);
+  assert.equal(activationKeyFromUri({ path: '/activate', query: `key=${K}x` }), undefined);
+});
