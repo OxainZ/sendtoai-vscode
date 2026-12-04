@@ -150,3 +150,24 @@ test('activationKeyFromUri: only /activate with a well-formed key', () => {
   assert.equal(activationKeyFromUri({ path: '/activate', query: 'key=not-a-key' }), undefined);
   assert.equal(activationKeyFromUri({ path: '/activate', query: `key=${K}x` }), undefined);
 });
+
+const { normalizeKey } = require('../out/extension.js');
+const { looksPartial } = require('../out/reply.js');
+
+test('normalizeKey: a key pasted with spaces, a newline or lower case is the same key', () => {
+  const K = '7FF228F3-A53B-FDA5-81EE-191E33774CA8';
+  assert.equal(normalizeKey(` ${K.toLowerCase()}\n`), K);
+  assert.equal(normalizeKey(`${K}\u200B`), K);
+  assert.equal(normalizeKey(''), '');
+});
+
+test('looksPartial: fragments and elided blocks are flagged, real files are not', () => {
+  const big = Array.from({ length: 40 }, (_, i) => `const v${i} = ${i};`).join('\n');
+  assert.match(looksPartial('const a = 1;', big), /much shorter/);
+  assert.match(looksPartial(`function a() {}\n// ... existing code ...\nfunction b() {}`, big), /placeholder/);
+  assert.match(looksPartial('def a():\n    pass\n# ... rest of the file unchanged', undefined), /placeholder/);
+  assert.equal(looksPartial(big.replace('v3 = 3', 'v3 = 33'), big), undefined, 'a full rewrite of similar size');
+  assert.equal(looksPartial('const a = 1;', 'const a = 0;\nconst b = 2;'), undefined, 'small files may legitimately shrink');
+  assert.equal(looksPartial('const a = 1;', undefined), undefined, 'a new file');
+  assert.equal(looksPartial('const xs = [...existing, 1];\nconsole.log("... other things");', undefined), undefined, 'spread syntax is not an elision');
+});

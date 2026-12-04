@@ -31,6 +31,26 @@ export function extractPathToken(s: string): string {
   return m ? m[1] : '';
 }
 
+const ELISION_RE = /^\s*(?:\/\/|#|\/\*|<!--|--|;)?\s*(?:\.{3}|…)\s*(?:\(?\s*)?(?:existing|rest of|unchanged|remaining|other|previous|same as|omitted|your)\b/im;
+
+/**
+ * Why a "whole file" block from an AI reply is probably only a fragment, or
+ * undefined if it looks complete. `current` is the file's present text when it
+ * exists. Used to keep such blocks unticked: applying one would replace a
+ * whole file with a snippet.
+ */
+export function looksPartial(content: string, current?: string): string | undefined {
+  if (ELISION_RE.test(content)) { return 'has a "… existing code …" placeholder, so it is not the whole file'; }
+  if (current === undefined) { return undefined; }
+  const lines = (t: string) => t.split('\n').filter(l => l.trim()).length;
+  const before = lines(current);
+  const after = lines(content);
+  if (before >= 10 && after < before * 0.5) {
+    return `much shorter than the current file (${before} → ${after} lines), so it looks like a fragment`;
+  }
+  return undefined;
+}
+
 /** A line that is essentially JUST a path (label line), not prose that mentions one. */
 function labelPath(line: string): string {
   const tok = extractPathToken(line);

@@ -3,6 +3,55 @@
 All notable changes to **Send to AI** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [3.18.0] — 2026-12-04
+
+A full audit of the extension and the license service. Everything below is a
+fix for something that could go wrong or was harder than it should be.
+
+### Fixed
+- **Apply AI Reply no longer pre-ticks a snippet as "replace whole file".** A
+  block that is much shorter than the file, or that contains a
+  "… existing code …" placeholder, is shown unticked with a warning.
+- **New files created by Apply AI Reply are saved on Windows.** They were
+  reported as "did not match the planned edit" and left unsaved.
+- **Deactivate License on This Machine stays deactivated.** The key is removed
+  from the settings too, so the next start no longer takes the slot back.
+- **A pasted key with a space, a newline or lower case is accepted**, and
+  re-entering the same key never uses a second activation slot.
+- **The file list no longer goes stale.** It rescans when the panel comes back
+  into view, and a rescan (also the ↺ button) keeps your selection.
+- **No more "Copied! 0 files".** Bundling with nothing ticked, or with no open
+  tabs, says what is wrong; the Bundle button is disabled when nothing is ticked.
+- **Bundle Errors** reports the files that are really in the bundle, updates
+  the stats and **Copy Again**, and cannot run twice at once.
+- Compact and Minimal formats kept deleting `#` lines inside Python
+  triple-quoted strings.
+- `Ctrl+Alt+A` copies what is on screen (unsaved edits, untitled editors).
+- Right-clicking a folder before the panel was ever opened now scopes the
+  picker to that folder, also in multi-root workspaces.
+- The getting-started walkthrough showed an old price.
+
+### Changed
+- **Fit to AI Window** says how many files it kept ("the 12 most relevant of
+  80") instead of a plain "Copied!". For free users, choosing a window or Git
+  Changes shows the Pro note once and then steps back, so Bundle keeps working.
+- `Ctrl+Alt+B` presses **Bundle to Clipboard** when the panel is already open.
+- Project notes save when you leave the box and are included once you have
+  written some. Format, prompt and the include box are remembered.
+- Large projects open with folders collapsed below the top level.
+- Empty states: "open a folder first", "everything here is ignored".
+- **Git Changes** carries a PRO tag up front. The command is named
+  **Apply AI Reply** everywhere. Right-click a file: **Copy File or Selection
+  for AI**; right-click a folder: **Bundle Project for AI**.
+
+### License service
+- Two machines activating at the same moment can no longer overwrite each
+  other, and a storage hiccup can no longer use up activation slots.
+- The Lemon Squeezy import can only add keys and activations, never switch a
+  working key off.
+- A dispute that is won or withdrawn switches the key back on.
+- The key e-mail is retried if it could not be sent the first time.
+
 ## [3.17.0] — 2026-12-03
 
 ### Added

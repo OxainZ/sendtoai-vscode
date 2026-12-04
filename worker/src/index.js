@@ -23,7 +23,7 @@
 //   GET  /thanks?session_id=…                          buyer's key after a Stripe checkout
 // Cron: the same import runs once a day while Lemon Squeezy is alive.
 
-import { handleLicense, importFromLemonSqueezy, markDisabled } from './licenses.js';
+import { handleLicense, importFromLemonSqueezy, markDisabled, getRecord, updateRecord } from './licenses.js';
 import { handleStripeWebhook, handleThanks } from './stripe.js';
 import { withStore } from './store.js';
 
@@ -86,6 +86,30 @@ export async function disableKeysForOrder(orderId, apiKey, fetchImpl = fetch, st
   return results;
 }
 
+export async function adminRecord(body, env) {
+  const key = typeof body?.key === 'string' ? body.key.trim() : '';
+  if (!key) { throw new Error('key is required'); }
+  let record = await getRecord(env.LICENSES, key);
+  if (!record) { return { ok: false, error: 'no such key in the store' }; }
+  const fields = {};
+  if (typeof body.disabled === 'boolean') {
+    fields.disabled = body.disabled;
+    fields.disabled_reason = body.disabled ? 'admin' : null;
+  }
+  if (body.activation_limit === null || (Number.isInteger(body.activation_limit) && body.activation_limit > 0)) {
+    fields.activation_limit = body.activation_limit;
+  } else if (body.activation_limit !== undefined) { throw new Error('activation_limit must be a positive whole number or null'); }
+  if (Object.keys(fields).length) {
+    // activation_limit: null means unlimited, which a patch would read as "delete".
+    if (fields.activation_limit === null) { throw new Error('unlimited seats are not supported here; give a number'); }
+    record = (await updateRecord(env.LICENSES, key, { type: 'patch', fields })).record;
+  }
+  if (typeof body.remove_instance === 'string' && body.remove_instance) {
+    record = (await updateRecord(env.LICENSES, key, { type: 'deactivate', instanceId: body.remove_instance })).record;
+  }
+  return { ok: true, record };
+}
+
 /** Only a FULL refund revokes the key; a partial refund is a goodwill gesture. */
 export function isFullRefund(payload) {
   return payload?.data?.attributes?.status === 'refunded';
@@ -119,6 +143,17 @@ export default {
       if (!env.ADMIN_TOKEN || !timingSafeEqualHex(given, env.ADMIN_TOKEN)) { return new Response('Not found', { status: 404 }); }
       try { return json({ ok: true, ...(await importFromLemonSqueezy(env)) }); }
       catch (e) { return json({ ok: false, error: String(e) }, 500); }
+    }
+    // Support: look at or repair one customer's record.
+    //   {"key":"…"}                               show it
+    //   {"key":"…","disabled":false}              re-enable (or true to disable)
+    //   {"key":"…","activation_limit":10}         change the seat count
+    //   {"key":"…","remove_instance":"<id>"}      free one activation slot
+    if (request.method === 'POST' && url.pathname === '/admin/record') {
+      const given = (request.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
+      if (!env.ADMIN_TOKEN || !timingSafeEqualHex(given, env.ADMIN_TOKEN)) { return new Response('Not found', { status: 404 }); }
+      try { return json(await adminRecord(await request.json(), env)); }
+      catch (e) { return json({ ok: false, error: String(e) }, 400); }
     }
     if (request.method !== 'POST' || url.pathname !== '/webhook') {
       return new Response('Not found', { status: 404 });

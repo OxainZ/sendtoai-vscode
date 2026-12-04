@@ -8,7 +8,7 @@
 [![Rating](https://img.shields.io/visual-studio-marketplace/stars/oxainz.sendtoai)](https://marketplace.visualstudio.com/items?itemName=oxainz.sendtoai&ssr=false#review-details)
 -->
 
-**The only VS Code extension that both bundles your code for any AI chat *and* applies the reply back.** No API key. No telemetry. Nothing leaves your machine except what you paste.
+**Copy your codebase into ChatGPT, Claude or Gemini in one paste, then apply the AI's reply back to your files, with a diff preview and undo.** No API key. No telemetry. Works with the chat you already use.
 
 <img src="images/demo.gif" alt="Send to AI in 15 seconds: the file tree is scanned, Bundle copies 5 files with a token count, the AI reply is applied with a diff preview and the edited file opens" width="960">
 
@@ -19,13 +19,13 @@
 </details>
 
 
-That's the whole loop, inside your editor:
+- **Copy**: bundle the whole project, your open tabs, or only the files with errors from the Problems panel, with the exact error messages attached.
+- **Paste**: into ChatGPT, Claude, Gemini or any other chat. A token count and context-window bars show whether it fits before you paste.
+- **Apply**: copy the AI's whole reply and click **📥 Apply AI Reply**. Pick the files, preview the diff, write the edits. Ctrl+Z undoes each file.
 
-1. **🐛 Bundle Errors** — grab every file VS Code is flagging + the exact error messages.
-2. Paste into ChatGPT, Claude, Gemini — whatever you already pay for (or don't).
-3. **📥 Apply AI Reply** — paste the answer back; it writes the edits to your files, reviewable and undoable.
+Web bundlers can't see your Problems panel or write to your files. This runs in your editor, so it can.
 
-No web tool that's free of an API key does this — because no web tool can see your Problems panel or write to your files. That's the editor-native moat.
+**Install:** click **Install** above, or search "Send to AI" in the Extensions view (Cursor, Windsurf, VSCodium: [Open VSX](https://open-vsx.org/extension/oxainz/sendtoai)). Then press `Ctrl+Alt+B` (`Cmd+Alt+B`) to open the panel. Free for the 50 most relevant files; [Pro is $14.99 once](https://sendtoai.dev#pricing) for the whole project.
 
 ---
 
@@ -78,7 +78,7 @@ Works with **any** AI you already use — it's a companion to your existing chat
 
 ### 💎 Pro tier ($14.99 lifetime)
 - **Unlimited** files per bundle
-- **🔀 Git diff mode** — bundle only changed/staged files for AI code review
+- **🔀 Git Changes mode** — bundle only modified, staged and new files for AI code review
 - **🎯 Fit to AI Window** — auto-trim to your AI's context using relevance
   ranking + dependency-graph awareness (keeps what matters, not the biggest files)
 - **📋 Named presets** (up to 10) — one-click reload of "backend only" etc.
@@ -94,7 +94,7 @@ Working in a team? The **Team pack** ($39 once, 5 developers, 25 activations on 
 ## 📦 Quick start
 
 1. **Install** the extension from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=oxainz.sendtoai) or, for Cursor, Windsurf and VSCodium, from [Open VSX](https://open-vsx.org/extension/oxainz/sendtoai) — the **SendToAI** icon appears in the activity bar.
-2. Open the panel and use the buttons, or right-click a file/folder → **Send to AI**.
+2. Open the panel, tick the files and click **Bundle to Clipboard**. Or right-click a folder → **Bundle Project for AI**, or a file → **Copy File or Selection for AI**.
 3. Paste into your favourite AI chat — then copy its reply and hit **📥 Apply AI Reply**.
 
 ### Typical loop
@@ -113,13 +113,13 @@ The fastest path — open the **SendToAI** view and click:
 - Bundle project, pick output format, set a token window, estimate cost
 
 ### Keyboard shortcuts
-- `Ctrl+Alt+B` (`Cmd+Alt+B`): open the SendToAI panel, ready to bundle the project
-- `Ctrl+Alt+A` (`Cmd+Alt+A`): copy the current file (or selection) to the clipboard with its path
+- `Ctrl+Alt+B` (`Cmd+Alt+B`): open the Send to AI panel; with the panel open, it presses **Bundle to Clipboard**
+- `Ctrl+Alt+A` (`Cmd+Alt+A`): copy the current file (or selection) to the clipboard with its path, unsaved edits included
 
 ### Command Palette
-`Ctrl+Shift+P` → type **"Send to AI"** → pick any command (including Bundle Errors / Apply AI Response).
+`Ctrl+Shift+P` → type **"Send to AI"** → pick any command (including Bundle Errors / Apply AI Reply).
 
-Pro license commands: **Enter License Key**, **Deactivate License on This Machine** (frees one of your 5 slots before moving to a new PC), and **Show License Activity** (a timestamped activation log to send support if anything goes wrong).
+After buying, the confirmation page activates Pro in one click; **Enter License Key** is the manual route. Pro license commands: **Enter License Key**, **Deactivate License on This Machine** (frees one of your 5 slots before moving to a new PC), and **Show License Activity** (a timestamped activation log to send support if anything goes wrong).
 
 ---
 
@@ -184,8 +184,8 @@ Output formats include an **XML** mode tuned for Claude and structured analysis,
 - 📝 **How it compares**: [Send to AI vs Repomix vs gitingest](https://dev.to/oxainz/pasting-a-whole-repo-into-chatgpt-or-claude-from-vs-code-send-to-ai-vs-repomix-vs-gitingest-1b9e) (dev.to)
 - 🐛 **Found a bug?** [Open an issue](https://github.com/OxainZ/sendtoai-vscode/issues)
 - 💬 **Need help?** support@sendtoai.dev
-- 💳 **Billing & refunds**: 30-day no-questions refund — email support@sendtoai.dev with your order number. Purchases are processed by Stripe as merchant of record (Stripe handles tax and VAT), so your receipt and card statement show **Link**, Stripe's checkout. Your key is shown on the page right after payment
-- ⭐ **Love it?** [Rate it 5 stars](https://marketplace.visualstudio.com/items?itemName=oxainz.sendtoai&ssr=false#review-details)
+- 💳 **Billing & refunds**: 30-day no-questions refund — email support@sendtoai.dev with your order number. Purchases are processed by Stripe as merchant of record (Stripe handles tax and VAT), so your receipt and card statement show **Link**, Stripe's checkout. After payment you get one-click **Activate in VS Code / Cursor / Windsurf** buttons, and the key is e-mailed to you
+- ⭐ **Useful?** [Leave an honest review](https://marketplace.visualstudio.com/items?itemName=oxainz.sendtoai&ssr=false#review-details)
 
 ## 📄 License
 

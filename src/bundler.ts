@@ -383,10 +383,26 @@ export function compactSource(text: string, ext: string): string {
   // shebang; stripping those silently corrupted the Compact/Minimal output.
   const hashComment  = ext === '.py' || ext === '.rb';
   const slashComment = !isJs && !hashComment;
+  // Inside a Python triple-quoted string a line starting with '#' is text (a
+  // Markdown heading in a prompt, embedded YAML), not a comment.
+  let inTriple: string | null = null;
+  const tripleState = (line: string) => {
+    for (let i = 0; i < line.length - 2; i++) {
+      const three = line.slice(i, i + 3);
+      if (inTriple) { if (three === inTriple) { inTriple = null; i += 2; } }
+      else if (three === '"""' || three === "'''") { inTriple = three; i += 2; }
+      else if (line[i] === '#') { break; }   // rest of the line is a comment
+    }
+  };
   return src
     .split('\n')
     .map(line => {
       const t = line.trimStart();
+      if (ext === '.py') {
+        const wasInside = inTriple !== null;
+        tripleState(line);
+        if (wasInside) { return line.trimEnd(); }
+      }
       if (hashComment  && t.startsWith('#') && !t.startsWith('#!')) { return null; }
       if (slashComment && t.startsWith('//')) { return null; }
       return line.trimEnd();
@@ -495,6 +511,8 @@ export interface BundleResult {
    *  user actually selected. The bundle still contains the most RELEVANT
    *  `fileCount` of them — never a paywall, always a usable bundle. */
   trimmedFrom?:  number;
+  /** Files selected before Fit to AI Window dropped the least relevant ones. */
+  fitFrom?:      number;
 }
 
 // Vendors quote ~4 chars/token for English prose; measured code runs closer to
@@ -672,7 +690,7 @@ export async function buildBundle(
   } else if (mode === 'git') {
     const changed = await collectGitChanges(rootPath);
     if (changed.length === 0) {
-      throw new Error('No changed files in this folder. Git Changes mode bundles modified, staged and untracked files; commit nothing yet, edit something, then try again.');
+      throw new Error('No changed files in this folder. Git Changes mode bundles modified, staged and new files. Edit something first, then try again.');
     }
     for (const uri of changed) {
       const rel  = path.relative(rootPath, uri.fsPath).replace(/\\/g, '/');
@@ -712,6 +730,14 @@ export async function buildBundle(
   }
 
   if (token.isCancellationRequested) { throw new Error('Cancelled'); }
+  // Never hand back a header-only bundle with a "Copied!" toast.
+  if (included.length === 0) {
+    throw new Error(mode === 'tabs'
+      ? 'No open tabs belong to this folder. Open the files you want to send, or switch to Project mode.'
+      : mode === 'git'
+        ? 'Every changed file is excluded by your ignore rules, so there is nothing to bundle.'
+        : 'Nothing to bundle: no file is ticked, or every ticked file is excluded by ignore rules.');
+  }
 
   // ── Phase 2: file tree ──────────────────────────────────────────────────────
   let treeRoot: TreeNode = { dirs: new Map(), files: [] };
@@ -823,6 +849,7 @@ export async function buildBundle(
   }
 
   // ── Fit-to-window: trim files largest-first until assembled bundle fits limit ──
+  let fitFrom: number | undefined;   // file count before the window cut, when it cut anything
   if (tokenLimit > 0) {
     // Overhead varies by format:
     //   standard/compact: two 64-char DIV lines + FILE: path + blank ≈ 240 chars = 60 tok
@@ -872,11 +899,13 @@ export async function buildBundle(
         else { ignoredCount++; }
       }
       if (kept.length === 0) {
+        const smallest = Math.min(...scored.map(f => f.est));
         throw new Error(
-          `Token limit (${tokenLimit.toLocaleString()}) is smaller than the fixed bundle overhead. ` +
-          `Increase the window size or select fewer files.`
+          `Nothing fits: the smallest selected file is about ${smallest.toLocaleString()} tokens and the window is ` +
+          `${tokenLimit.toLocaleString()}. Pick a larger window, or the Compact or Minimal format.`
         );
       }
+      fitFrom = scored.length;
       kept.sort((a, b) => a.rel.localeCompare(b.rel));
       fileContents.splice(0, fileContents.length, ...kept.map(f => ({ rel: f.rel, content: f.content })));
 
@@ -1008,5 +1037,5 @@ export async function buildBundle(
     `${tokenEstimate.toLocaleString()} (~${cost.haiku} Haiku · ${cost.sonnet} Sonnet · ${cost.opus} Opus)`
   );
 
-  return { bundle, fileCount: included.length, ignoredCount, tokenEstimate, folderName, fileTypes, trimmedFrom };
+  return { bundle, fileCount: included.length, ignoredCount, tokenEstimate, folderName, fileTypes, trimmedFrom, fitFrom };
 }

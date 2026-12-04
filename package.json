@@ -2,7 +2,7 @@
     "name": "sendtoai",
     "displayName": "Send to AI — Copy Codebase to ChatGPT, Claude & Gemini",
     "description": "Copy your codebase into ChatGPT, Claude or Gemini in one paste, then apply the AI's edits back to your files. Bundles the errors from the Problems panel with the code they point at. No API key, no telemetry, nothing leaves your machine. Free: the 50 most relevant files. Pro ($14.99 once): the whole project.",
-    "version": "3.17.0",
+    "version": "3.18.0",
     "publisher": "oxainz",
     "icon": "resources/icon.png",
     "license": "MIT",
@@ -87,12 +87,12 @@
         "commands": [
             {
                 "command": "sendtoai.sendToAI",
-                "title": "📋 Send to AI",
+                "title": "📋 Copy File or Selection for AI",
                 "category": "Send to AI"
             },
             {
                 "command": "sendtoai.bundleProject",
-                "title": "🚀 Bundle Project for AI",
+                "title": "🚀 Bundle Project for AI (open panel)",
                 "category": "Send to AI"
             },
             {
@@ -102,7 +102,7 @@
             },
             {
                 "command": "sendtoai.applyResponse",
-                "title": "📥 Apply AI Response (paste-back)",
+                "title": "📥 Apply AI Reply",
                 "category": "Send to AI"
             },
             {
@@ -164,7 +164,13 @@
             "explorer/context": [
                 {
                     "command": "sendtoai.bundleProject",
-                    "group": "sendtoai"
+                    "group": "sendtoai",
+                    "when": "explorerResourceIsFolder"
+                },
+                {
+                    "command": "sendtoai.sendToAI",
+                    "group": "sendtoai",
+                    "when": "!explorerResourceIsFolder"
                 }
             ]
         },
@@ -181,7 +187,7 @@
                 "sendtoai.autoOpenAI": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Automatically open AI chat interface after copying content"
+                    "description": "After a bundle is copied, open claude.ai in your browser."
                 }
             }
         },
@@ -245,7 +251,7 @@
         "watch": "tsc -watch -p ./",
         "publish:ovsx": "npx ovsx publish -p $OVSX_TOKEN",
         "test": "npm run compile && node --check media/panel.js && node --test test/bundler.test.cjs test/extension.test.cjs test/panel.test.cjs",
-        "test:worker": "cd worker && node --import ./test/support/register.mjs --test test/index.test.js test/licenses.test.js test/stripe.test.js test/store.test.js",
+        "test:worker": "cd worker && node --import ./test/support/register.mjs --test test/index.test.js test/licenses.test.js test/stripe.test.js test/store.test.js test/audit3.test.js",
         "lint": "eslint .",
         "test:e2e": "npm run compile && node test/e2e/runTests.cjs",
         "demo:record": "npm run compile && node tools/demo/record.cjs"

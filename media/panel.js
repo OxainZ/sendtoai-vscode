@@ -38,6 +38,7 @@
     } else {
       picker.classList.remove('show');
     }
+    refreshBundleBtn();
   }
 
   function onPromptChange() {
@@ -150,7 +151,43 @@
     checkPaths(inFolder.length ? inFolder : all, true);
   }
 
+  const dirOf = p => { const i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
+
+  // Which of `nowAll` to tick after a rescan, given what existed and was ticked before.
+  function keepSelection(nowAll, prevAll, prevChecked) {
+    const wasAll = prevChecked.size === prevAll.size;
+    const dirs = new Map();   // dir → [files before, of which ticked]
+    for (const p of prevAll) {
+      const e = dirs.get(dirOf(p)) || [0, 0];
+      e[0]++; if (prevChecked.has(p)) { e[1]++; }
+      dirs.set(dirOf(p), e);
+    }
+    return nowAll.filter(p => {
+      if (prevAll.has(p)) { return prevChecked.has(p); }
+      if (wasAll) { return true; }
+      const e = dirs.get(dirOf(p));
+      return !!e && e[0] > 0 && e[0] === e[1];
+    });
+  }
+
+  function collapseBelowTop(root) {
+    (function walk(node, depth) {
+      if (!node.isDir) { return; }
+      if (depth >= 2) { collapsed.add(node.path); }
+      for (const c of node.children) { walk(c, depth + 1); }
+    })(root, 0);
+  }
+
+  let busy = false;
+  function refreshBundleBtn() {
+    const nothing = currentMode === 'project' && treeBuilt && checked.size === 0;
+    const btn = document.getElementById('bundleBtn');
+    btn.disabled = busy || nothing;
+    btn.title = nothing ? 'Tick at least one file to bundle' : '';
+  }
+
   function updateSummary() {
+    refreshBundleBtn();
     const sel   = checked.size;
     const total = totalCount;
     const toks  = selectedTokSum;
@@ -181,6 +218,15 @@
 
     const scroll = document.getElementById('treeScroll');
     scroll.innerHTML = '';
+    if (totalCount === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'tree-loading';
+      empty.textContent = treeData.name
+        ? 'No files to bundle here. Everything is excluded by .gitignore or .sendtoaiignore, or the folder is empty.'
+        : 'Open a folder first (File → Open Folder), then come back here.';
+      scroll.appendChild(empty);
+      return;
+    }
 
     for (const { node, depth } of rows) {
       const row = document.createElement('div');
@@ -285,7 +331,8 @@
     if (!preset) { return; }
     checked.clear();
     selectedTokSum = 0;
-    checkPaths(preset.paths, true);
+    // Files deleted or renamed since the preset was saved are skipped.
+    checkPaths(treeBuilt ? preset.paths.filter(p => pathToTok.has(p)) : preset.paths, true);
     renderTree();
     updateSummary();
   }
@@ -314,6 +361,30 @@
     if (!sel) { return; }
     send('deletePreset', { presetName: sel });
   }
+
+  // ── Remembered choices (survive a window reload) ───────────────────────────────
+  function remember(patch) { vscode.setState(Object.assign({}, vscode.getState() || {}, patch)); }
+  (function restoreChoices() {
+    const st = vscode.getState() || {};
+    const fmt = document.getElementById('formatSelect');
+    const prm = document.getElementById('promptSelect');
+    if (st.format && [...fmt.options].some(o => o.value === st.format)) { fmt.value = st.format; }
+    if (typeof st.prompt === 'string' && [...prm.options].some(o => o.value === st.prompt)) { prm.value = st.prompt; }
+    if (typeof st.customPrompt === 'string') { document.getElementById('customPrompt').value = st.customPrompt; }
+    onPromptChange();
+    fmt.addEventListener('change', () => remember({ format: fmt.value }));
+    prm.addEventListener('change', () => remember({ prompt: prm.value }));
+    document.getElementById('customPrompt').addEventListener('change', e => remember({ customPrompt: e.target.value }));
+    document.getElementById('includeCtx').addEventListener('change', e => remember({ includeCtx: e.target.checked }));
+    // Notes save themselves when you leave the box; the Save button stays as a visible confirmation.
+    document.getElementById('projectNotes').addEventListener('change', () => {
+      saveContext();
+      const st2 = vscode.getState() || {};
+      if (typeof st2.includeCtx !== 'boolean' && document.getElementById('projectNotes').value.trim()) {
+        document.getElementById('includeCtx').checked = true;
+      }
+    });
+  })();
 
   // ── Auto-scan and load context/presets on startup ──────────────────────────────
   requestScan();
@@ -367,35 +438,35 @@
       return;
     }
     if (d.command === 'busy') {
-      const btn = document.getElementById('bundleBtn');
-      btn.disabled = true;
+      busy = true;
+      refreshBundleBtn();
       document.getElementById('btnIcon').innerHTML = '<span class="spinner"></span>';
       document.getElementById('btnLabel').textContent = 'Bundling…';
-      document.getElementById('shortcutHint').style.display = 'none';
       return;
     }
     if (d.command === 'idle') {
-      const btn = document.getElementById('bundleBtn');
-      btn.disabled = false;
+      busy = false;
+      refreshBundleBtn();
       document.getElementById('btnIcon').textContent = '📦';
       document.getElementById('btnLabel').textContent = 'Bundle to Clipboard';
-      document.getElementById('shortcutHint').style.display = '';
       return;
     }
     if (d.command === 'showUpgrade') {
       // Re-enable button and show banner
-      const btn = document.getElementById('bundleBtn');
-      btn.disabled = false;
+      busy = false;
+      refreshBundleBtn();
       document.getElementById('btnIcon').textContent = '📦';
       document.getElementById('btnLabel').textContent = 'Bundle to Clipboard';
-      document.getElementById('shortcutHint').style.display = '';
+      // A Pro-only choice must not keep blocking the free Bundle button.
+      if (d.reason === 'window') { document.getElementById('windowSelect').value = '0'; }
+      if (d.reason === 'git') { setMode('project'); }
       // Contextual copy — say why THIS action needs Pro, with the user's real numbers
       const msgs = {
         files:   '⚡ <strong>That\'s a Pro-size bundle</strong> — ' +
                  (typeof d.fileCount === 'number' ? 'you selected <strong>' + d.fileCount + ' files</strong>; the' : 'the') +
                  ' Free tier bundles up to 50.<br>Pro removes the limit — $14.99, once, yours forever.',
-        git:     '🔀 <strong>Git Changes is a Pro feature</strong> — bundle only what you changed, perfect for AI code review.<br>$14.99 once unlocks it (plus unlimited files, presets, and Fit to AI Window).',
-        window:  '🎯 <strong>Fit to AI Window is a Pro feature</strong> — auto-trims the bundle to your AI\'s context, keeping the most relevant files.<br>$14.99 once unlocks it (plus unlimited files, git diff, and presets).',
+        git:     '🔀 <strong>Git Changes is a Pro feature</strong> — bundle only what you changed, perfect for AI code review.<br>$14.99 once unlocks it (plus unlimited files, presets, and Fit to AI Window).<br>You are back on <strong>Project</strong>, which is free.',
+        window:  '🎯 <strong>Fit to AI Window is a Pro feature</strong> — auto-trims the bundle to your AI\'s context, keeping the most relevant files.<br>$14.99 once unlocks it (plus unlimited files, git diff, and presets).<br>The limit is back on <strong>No limit</strong>, so Bundle works as before.',
         presets: '📋 <strong>Named presets are a Pro feature</strong> — save this selection and reload it in one click.<br>$14.99 once unlocks presets, unlimited files, git diff, and Fit to AI Window.',
       };
       document.getElementById('upgradeMsg').innerHTML = (msgs[d.reason] || msgs.files) +
@@ -416,6 +487,14 @@
     }
     if (d.command === 'contextLoaded') {
       document.getElementById('projectNotes').value = d.notes || '';
+      // Notes someone wrote are meant to be sent, unless they said otherwise.
+      const st = vscode.getState() || {};
+      document.getElementById('includeCtx').checked =
+        typeof st.includeCtx === 'boolean' ? st.includeCtx : !!(d.notes && d.notes.trim());
+      return;
+    }
+    if (d.command === 'triggerBundle') {
+      if (!busy && !document.getElementById('bundleBtn').disabled) { doBundle(); }
       return;
     }
     if (d.command === 'contextSaved') {
@@ -446,20 +525,34 @@
       return;
     }
     if (d.command === 'scanResult') {
+      // A rescan of the SAME folder keeps the user's selection: files that are
+      // still there stay as they were, and a new file is ticked when its
+      // folder (or everything) was ticked. Only a first scan selects all.
+      const sameRoot = !!(treeData && d.tree && treeData.name === d.tree.name && totalCount > 0);
+      const prevAll = sameRoot ? new Set(pathToTok.keys()) : null;
+      const prevChecked = sameRoot ? new Set(checked) : null;
       treeData  = d.tree;
-      if (d.tree && d.tree.name) { document.getElementById('projName').textContent = '📁 ' + d.tree.name; }
+      if (d.tree && d.tree.name) {
+        document.getElementById('projName').textContent = '📁 ' + d.tree.name;
+        document.getElementById('pickerRoot').textContent = d.tree.name;
+      }
       pathToTok.clear();
       precomputeDescendants(treeData); // builds descCache, countCache, pathToTok in O(n)
       totalCount = totalFileCount(treeData);
+      const firstBuild = !sameRoot;
       treeBuilt = true;
       checked.clear();
       selectedTokSum = 0;
       if (pendingPreselect) {
         applyPreselect();
+      } else if (prevAll) {
+        checkPaths(keepSelection(fileDescendants(treeData), prevAll, prevChecked), true);
       } else {
         // Default: select all files
         checkPaths(fileDescendants(treeData), true);
       }
+      // A big project fully expanded is thousands of rows in a small box.
+      if (firstBuild && totalCount > 300) { collapseBelowTop(treeData); }
       renderTree();
       updateSummary();
       return;
