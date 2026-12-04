@@ -10,20 +10,24 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const PROMPT = 'Make add() reject non-finite numbers and move clamp into its own file';
 const REPLY = [
-  'Two changes. `add` now validates its inputs, and `clamp` moves to its own module.',
+  'Two changes. `clamp` moves to its own module, and `add` now validates its inputs.',
+  '',
+  '```ts src/utils/clamp.ts',
+  'export const clamp = (n: number, lo: number, hi: number) =>',
+  '  Math.min(hi, Math.max(lo, n));',
+  '```',
   '',
   '```ts src/math.ts',
+  '/**',
+  ' * Numeric helpers shared by the API routes.',
+  ' * Keep these pure: no I/O and no globals.',
+  ' */',
   'export function add(x: number, y: number): number {',
   '  if (!Number.isFinite(x) || !Number.isFinite(y)) {',
   '    throw new TypeError(\'add() expects finite numbers\');',
   '  }',
   '  return x + y;',
   '}',
-  '```',
-  '',
-  '```ts src/utils/clamp.ts',
-  'export const clamp = (n: number, lo: number, hi: number) =>',
-  '  Math.min(hi, Math.max(lo, n));',
   '```',
 ].join('\n');
 
@@ -89,6 +93,7 @@ exports.run = async function run() {
   await clear();                                                        // a toast pauses the embedded browser
   await sleep(300);
   caption(2, 'Paste into any AI chat', 'ChatGPT, Claude, Gemini… your files and prompt arrive as one message');
+  const sweep = setInterval(clear, 200);                                // a late toast would pause it mid-reply
   await vscode.commands.executeCommand('simpleBrowser.show', url);
   await sleep(1000);
   Object.assign(state, { phase: 'pasted', chipName: 'sample-api-bundle.txt', chipMeta: `${files} files · ~${tokens} tokens · pasted from clipboard` });
@@ -100,6 +105,7 @@ exports.run = async function run() {
   state.copyHot = true;
   await vscode.env.clipboard.writeText(REPLY);
   await sleep(1400);
+  clearInterval(sweep);
 
   // ── 3. Apply the reply, preview the diff ────────────────────────────────────
   caption(3, 'Apply the reply back to your files', 'every file block becomes an edit · preview the diff first');

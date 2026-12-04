@@ -16,6 +16,7 @@ test/fixtures/sample/big.csv
 test/fixtures/sample/src/*.js
 test/fixtures/sample/src/*.js.map
 tools/demo/frames/
+tools/demo/work/
 worker/secret.txt
 worker/key.txt
 *-bundle.txt

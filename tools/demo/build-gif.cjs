@@ -67,7 +67,7 @@ function downscale(png, w) {
 
 // Captions sit in their own strip above the window, so they never cover the code.
 const BAND = 128;          // px at capture scale
-const BAND_RGB = [13, 17, 23];
+const BAND_RGB = [24, 24, 24];   // Dark Modern title bar
 function withBand(png, cap) {
   const w = png.width, h = png.height + BAND;
   const data = Buffer.alloc(w * h * 4);
