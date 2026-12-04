@@ -65,7 +65,17 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
   /** Right-clicking a folder in the explorer should scope the picker to it
    *  instead of silently selecting the whole workspace (2026-08-19 audit #8). */
   public preselectFolder(rel: string): void {
-    this._view?.webview.postMessage({ command: 'preselectFolder', rel });
+    // The panel may not exist yet (first use is often this very right-click):
+    // keep the folder and hand it over when the page asks for its first scan.
+    if (!this._view) { this._pendingPreselect = rel; return; }
+    this._view.webview.postMessage({ command: 'preselectFolder', rel });
+  }
+  private _pendingPreselect?: string;
+  /** True when the panel is on screen. */
+  public get visible(): boolean { return !!this._view?.visible; }
+  /** Press the Bundle button (keyboard shortcut while the panel is open). */
+  public triggerBundle(): void {
+    this._view?.webview.postMessage({ command: 'triggerBundle' });
   }
 
   public resolveWebviewView(
@@ -77,6 +87,9 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
     webviewView.onDidDispose(() => {
       if (this._view === webviewView) { this._view = undefined; }
     });
+    // Files change while the panel is hidden. Rescan when it comes back, so a
+    // bundle never silently leaves out a file created since the last scan.
+    webviewView.onDidChangeVisibility(() => { if (webviewView.visible) { this._onScan?.(); } });
     webviewView.webview.options = { enableScripts: true, localResourceRoots: [this._extensionUri] };
     webviewView.webview.html = this._html(webviewView.webview);
 
@@ -99,6 +112,10 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
       if (this.inbound.length > 50) { this.inbound.shift(); }
       switch (msg.command) {
         case 'requestScan':
+          if (this._pendingPreselect) {
+            webviewView.webview.postMessage({ command: 'preselectFolder', rel: this._pendingPreselect });
+            this._pendingPreselect = undefined;
+          }
           this._onScan?.();
           break;
         case 'saveContext':
@@ -139,6 +156,9 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
         case 'openUrl':
           // Only http(s) — never let a webview message launch arbitrary URI handlers
           if (msg.url && /^https?:\/\//i.test(msg.url)) { vscode.env.openExternal(vscode.Uri.parse(msg.url)); }
+          break;
+        case 'upgradeToPro':
+          vscode.commands.executeCommand('sendtoai.upgradeToPro');
           break;
         case 'enterLicenseKey':
           vscode.commands.executeCommand('sendtoai.enterLicenseKey');
@@ -195,6 +215,7 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
 
   private _html(webview: vscode.Webview): string {
     const nonce = this._getNonce();
+    const mod = process.platform === 'darwin' ? 'Cmd' : 'Ctrl';
     const media = (name: string) =>
       webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'media', name)).toString();
     const cssUri = media('panel.css');
@@ -223,13 +244,13 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
   <div class="mode-tabs">
     <button class="mode-tab active" data-mode="project" data-act="setMode" data-arg="project">📦 Project</button>
     <button class="mode-tab" data-mode="tabs" data-act="setMode" data-arg="tabs">📄 Open Tabs</button>
-    <button class="mode-tab" data-mode="git" data-act="setMode" data-arg="git">🔀 Git Changes</button>
+    <button class="mode-tab" data-mode="git" data-act="setMode" data-arg="git" title="Only the files git reports as modified, staged or new">🔀 Git Changes <span class="pro-tag" style="font-size:8px;background:linear-gradient(135deg,#f7b733,#e07b39);color:#fff;padding:1px 4px;border-radius:6px;font-weight:800;vertical-align:middle;">PRO</span></button>
   </div>
 </div>
 
 <!-- File Picker (shown in Full Project mode only) -->
 <div id="pickerSection" class="show">
-  <div class="section-label">Files</div>
+  <div class="section-label">Files <span id="pickerRoot" style="font-weight:400;text-transform:none;opacity:.75"></span></div>
 
   <!-- Preset dropdown -->
   <div class="preset-bar">
@@ -243,7 +264,7 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
     <span class="picker-lbl" id="pickerLabel">Scanning…</span>
     <button class="btn-sm" data-act="pickerAll">All</button>
     <button class="btn-sm" data-act="pickerNone">None</button>
-    <button class="btn-sm" data-act="requestScan">↺</button>
+    <button class="btn-sm" data-act="requestScan" title="Rescan files (keeps your selection)" aria-label="Rescan files">↺</button>
   </div>
   <div class="tree-scroll" id="treeScroll">
     <div class="tree-loading">Loading file tree…</div>
@@ -323,7 +344,7 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
 <div class="upgrade-banner" id="upgradeBanner">
   <p id="upgradeMsg">⚡ <strong>Pro feature</strong> — Free tier is limited to 50 files.<br>
   Upgrade for unlimited files, presets, and git diff mode.</p>
-  <button class="btn-upgrade" data-act="openUrl" data-arg="https://buy.stripe.com/fZu6oI9CBdUI5Ja0hAbV600">Get Pro — $14.99 once →</button>
+  <button class="btn-upgrade" data-act="send" data-arg="upgradeToPro">Get Pro — $14.99 once →</button>
   <div style="font-size:10px;text-align:center;margin-top:4px;color:var(--vscode-descriptionForeground);">Lifetime updates · 5 machines · 30-day refund · <a href="#" style="color:#e07b39;text-decoration:none;" data-act="openUrl" data-arg="https://buy.stripe.com/14A5kE02103S8Vm8O6bV601">Team of 5: $39</a></div>
   <button class="btn-upgrade" style="margin-top:6px;background:#444;" data-act="send" data-arg="enterLicenseKey">Already have a key? Activate it →</button>
 </div>
@@ -332,7 +353,7 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
 <button class="btn-bundle" id="bundleBtn" data-act="doBundle">
   <span id="btnIcon">📦</span>
   <span id="btnLabel">Bundle to Clipboard</span>
-  <span id="shortcutHint" style="font-size:10px;font-weight:400;opacity:0.7">Ctrl+Alt+B</span>
+  <span id="shortcutHint" style="font-size:10px;font-weight:400;opacity:0.7">${mod}+Alt+B</span>
 </button>
 
 <!-- Smart actions (editor-native — what web bundlers can't do) -->
@@ -378,7 +399,7 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
     <div class="bar-bg"><div class="bar-fill" id="barPaid" style="width:0%"></div></div>
   </div>
   <div class="cost-card">
-    <div class="cost-title">Cost per send</div>
+    <div class="cost-title" title="Pasting into ChatGPT, Claude or Gemini costs nothing extra: it is part of your plan. These are the prices if the same text went through the API.">If sent through the API</div>
     <div class="stat-row"><span class="stat-lbl">Haiku 5.5</span><span class="stat-val" id="ch">—</span></div>
     <div class="stat-row"><span class="stat-lbl">Sonnet 5.5</span><span class="stat-val" id="cs">—</span></div>
     <div class="stat-row"><span class="stat-lbl">Opus 5.5</span><span class="stat-val" id="co">—</span></div>
@@ -393,7 +414,7 @@ export class SendToAIPanel implements vscode.WebviewViewProvider {
   <p class="timestamp" id="ts"></p>
 </div>
 
-<p class="shortcut"><kbd>Ctrl+Alt+B</kbd> bundle · <kbd>Ctrl+Alt+A</kbd> copy current file</p>
+<p class="shortcut"><kbd>${mod}+Alt+B</kbd> bundle · <kbd>${mod}+Alt+A</kbd> copy current file or selection</p>
 
 <script nonce="${nonce}" src="${jsUri}"></script>
 </body>

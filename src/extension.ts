@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 import { SendToAIPanel, PanelRequest } from './panel';
 import { buildBundle, scanProjectTree } from './bundler';
-import { parseReply, applySearchReplace, groupReplyEdits } from './reply';
+import { parseReply, applySearchReplace, groupReplyEdits, looksPartial } from './reply';
 import { estimateTokens } from './bundler';
 import type { DemoAction } from './panel';
 import { estimateCost } from './costEstimator';
@@ -352,6 +352,11 @@ async function refreshLicense(
   return remote;
 }
 
+/** A key as typed or pasted, in the one form everything else compares: trimmed, upper case. */
+export function normalizeKey(raw: string): string {
+  return String(raw ?? '').replace(/[\s​﻿]+/g, '').toUpperCase();
+}
+
 /** The license key an activation link carries, or undefined if the link is not one. */
 export function activationKeyFromUri(uri: { path: string; query: string }): string | undefined {
   if (uri.path !== '/activate') { return undefined; }
@@ -591,6 +596,13 @@ export function activate(context: vscode.ExtensionContext) {
           if (pick === 'Get Pro ($14.99 once)') { void vscode.commands.executeCommand('sendtoai.upgradeToPro'); }
           else if (pick) { panel.showUpgradePrompt('files', result.trimmedFrom); }
         });
+      } else if (result.fitFrom) {
+        // Fit to AI Window left files out: say so, never a plain "Copied!".
+        vscode.window.showInformationMessage(
+          `\u2705 Copied the ${result.fileCount} most relevant of ${result.fitFrom} files to fit ` +
+          `${req.targetWindow.toLocaleString()} tokens \u00b7 ~${result.tokenEstimate.toLocaleString()} tokens. ` +
+          `The file list at the top of the bundle shows what is in it.`
+        );
       } else {
         vscode.window.showInformationMessage(
           `\u2705 Copied! ${result.fileCount} files \u00b7 ~${result.tokenEstimate.toLocaleString()} tokens`
@@ -622,22 +634,27 @@ export function activate(context: vscode.ExtensionContext) {
       const target = uri ?? ed?.document.uri;
       if (!target) { vscode.commands.executeCommand('sendtoai.panel.focus'); return; }
       try {
-        const stat = await vscode.workspace.fs.stat(target);
-        if (stat.type === vscode.FileType.Directory) {
-          vscode.commands.executeCommand('sendtoai.panel.focus');
-          return;
+        // What is on screen is the truth: an open document (unsaved edits and
+        // untitled editors included) wins over the copy on disk.
+        const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === target.toString());
+        if (!doc) {
+          const stat = await vscode.workspace.fs.stat(target);
+          if (stat.type === vscode.FileType.Directory) {
+            vscode.commands.executeCommand('sendtoai.panel.focus');
+            return;
+          }
         }
         // A non-empty selection means "send just this" — the fastest possible path.
         const sel = ed && !ed.selection.isEmpty && ed.document.uri.toString() === target.toString()
           ? ed.document.getText(ed.selection)
-          : Buffer.from(await vscode.workspace.fs.readFile(target)).toString('utf8');
-        const rel = vscode.workspace.asRelativePath(target);
+          : doc ? doc.getText() : Buffer.from(await vscode.workspace.fs.readFile(target)).toString('utf8');
+        const rel = target.scheme === 'untitled' ? 'untitled' : vscode.workspace.asRelativePath(target);
         await vscode.env.clipboard.writeText(`FILE: ${rel}\n\n${sel}`);
         vscode.window.showInformationMessage(
           `\u2705 Copied ${rel} \u00b7 ~${estimateTokens(sel).toLocaleString()} tokens`);
         void maybeAskForReview(context);
       } catch {
-        vscode.commands.executeCommand('sendtoai.panel.focus');
+        vscode.window.showErrorMessage(`SendToAI: Could not read ${path.basename(target.fsPath) || 'that file'}.`);
       }
     }),
     vscode.commands.registerCommand('sendtoai.bundleProject', async (uri?: vscode.Uri) => {
@@ -645,10 +662,18 @@ export function activate(context: vscode.ExtensionContext) {
       if (uri) {
         try {
           const stat = await vscode.workspace.fs.stat(uri);
-          if (stat.type === vscode.FileType.Directory) {
-            panel.preselectFolder(vscode.workspace.asRelativePath(uri));
+          const base = resolveRoot();
+          if (stat.type === vscode.FileType.Directory && base) {
+            // Relative to the folder the panel shows (asRelativePath adds the
+            // folder name in a multi-root workspace, which then matches nothing).
+            const rel = path.relative(base.fsPath, uri.fsPath).split(path.sep).join('/');
+            if (rel && !rel.startsWith('..')) { panel.preselectFolder(rel); }
           }
         } catch { /* fall through to a plain focus */ }
+      } else if (panel.visible) {
+        // The panel is already open: the shortcut presses its Bundle button.
+        panel.triggerBundle();
+        return;
       }
       vscode.commands.executeCommand('sendtoai.panel.focus');
     }),
@@ -680,6 +705,11 @@ export function activate(context: vscode.ExtensionContext) {
       }
       const contextBlock = `PROBLEMS REPORTED BY VS CODE (please fix):\n${problemLines.join('\n')}`;
       const prompt = 'Fix the errors and warnings listed in the project context above. For each, explain the root cause and the fix briefly.';
+      if (bundling) {
+        vscode.window.showInformationMessage('SendToAI: A bundle is already in progress.');
+        return;
+      }
+      bundling = true;
       panel.setBusy(true);
       try {
         const result = await vscode.window.withProgress(
@@ -689,8 +719,13 @@ export function activate(context: vscode.ExtensionContext) {
         if (!result) { return; }
         await vscode.env.clipboard.writeText(result.bundle);
         lastBundle = { text: result.bundle, folderName: result.folderName };
+        // Keep the panel's stats and "Copy Again" on THIS bundle, and report
+        // the files that are really in it (ignored paths are left out).
+        panel.updateStats(result, estimateCost(result.tokenEstimate));
+        const skipped = errorFiles.size - result.fileCount;
         vscode.window.showInformationMessage(
-          `✅ Copied! ${errorFiles.size} file(s) with problems + ${problemLines.length} diagnostics · ~${result.tokenEstimate.toLocaleString()} tokens. Paste into your AI.`);
+          `✅ Copied! ${result.fileCount} file(s) with problems + ${problemLines.length} diagnostics · ~${result.tokenEstimate.toLocaleString()} tokens` +
+          (skipped > 0 ? ` (${skipped} file(s) left out by ignore rules; their messages are still listed)` : '') + '. Paste into your AI.');
         void maybeAskForReview(context);
         if (vscode.workspace.getConfiguration('sendtoai').get<boolean>('autoOpenAI')) {
           vscode.env.openExternal(vscode.Uri.parse('https://claude.ai'));
@@ -699,6 +734,7 @@ export function activate(context: vscode.ExtensionContext) {
         const msg = e instanceof Error ? e.message : String(e);
         if (msg !== 'Cancelled') { vscode.window.showErrorMessage(`SendToAI: ${msg}`); }
       } finally {
+        bundling = false;
         panel.setBusy(false);
       }
     }),
@@ -754,6 +790,10 @@ export function activate(context: vscode.ExtensionContext) {
           content = entry.full;
           desc = `${content.split('\n').length} lines · ${exists ? 'replace whole file' : 'new file'}`;
           if (entry.truncated) { notes.push('⚠ reply looks cut off before the closing fence'); ok = false; }
+          // A snippet the AI meant as "change this part" must never be
+          // pre-ticked as a whole-file replacement.
+          const partial = looksPartial(content, exists ? current : undefined);
+          if (partial) { notes.push('⚠ ' + partial); ok = false; }
           if (entry.sr.length) {
             const r = applySearchReplace(content, entry.sr);
             content = r.content;
@@ -828,7 +868,9 @@ export function activate(context: vscode.ExtensionContext) {
       for (const t of targets) {
         try {
           const doc = await vscode.workspace.openTextDocument(t.uri);
-          if (doc.getText() !== t.text) { failed.push(path.relative(root.fsPath, t.uri.fsPath)); continue; }
+          // A new file takes the editor's default line endings, so compare the text, not the EOLs.
+          const lf = (x: string) => x.split('\r\n').join('\n');
+          if (lf(doc.getText()) !== lf(t.text)) { failed.push(path.relative(root.fsPath, t.uri.fsPath)); continue; }
           if (doc.isDirty) { await doc.save(); }
         } catch { failed.push(path.relative(root.fsPath, t.uri.fsPath)); }
       }
@@ -880,15 +922,20 @@ export function activate(context: vscode.ExtensionContext) {
     }),
 
     vscode.commands.registerCommand('sendtoai.enterLicenseKey', async (presetKey?: unknown) => {
-      const inputKey = typeof presetKey === 'string' && presetKey ? presetKey : await vscode.window.showInputBox({
-        prompt: 'Enter your SendToAI Pro license key',
+      const typed = typeof presetKey === 'string' && presetKey ? presetKey : await vscode.window.showInputBox({
+        prompt: 'Enter your Send to AI Pro license key (it is in your purchase e-mail)',
         placeHolder: 'XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX',
         ignoreFocusOut: true,
+        validateInput: v => (!v.trim() || LICENSE_RE.test(normalizeKey(v)))
+          ? undefined : 'A key looks like XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX. Copy the whole key from your e-mail.',
       });
-      if (!inputKey) { return; }
+      if (!typed) { return; }
+      // A key copied from an e-mail often carries a space or a newline, and
+      // may be in lower case: the same key must always compare equal.
+      const inputKey = normalizeKey(typed);
 
       if (!LICENSE_RE.test(inputKey)) {
-        vscode.window.showErrorMessage('SendToAI: Invalid license key format.');
+        vscode.window.showErrorMessage('SendToAI: That is not a license key. It looks like XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX; copy the whole key from your purchase e-mail.');
         return;
       }
 
@@ -899,7 +946,7 @@ export function activate(context: vscode.ExtensionContext) {
         // orphaned this machine's own slot whenever activation failed (limit
         // reached, network blip), and an orphaned slot can never be freed again.
         const oldStr = await context.secrets.get(SECRETS_KEY);
-        let oldKey = getLicenseKey();
+        let oldKey = normalizeKey(getLicenseKey());
         if (oldStr && !LICENSE_RE.test(oldKey)) {
           // Setting was blanked but an activation is stored: does it belong to this key?
           try {
@@ -931,7 +978,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         if (result === null) {
           vscode.window.showWarningMessage(
-            'SendToAI: Could not reach activation server. License saved — will activate when online.'
+            'SendToAI: Could not reach the activation server. Your key is saved; Pro switches on the next time VS Code starts with a connection (or run this command again once you are online).'
           );
         } else if (!result.ok) {
           if (result.limitReached) {
@@ -953,7 +1000,10 @@ export function activate(context: vscode.ExtensionContext) {
         panel.sendProStatus(valid);
 
         if (result !== null) {
-          vscode.window.showInformationMessage('\uD83C\uDF89 License activated! PRO features enabled.');
+          // The server said yes a moment ago. If the follow-up check hit a
+          // network blip, the activation still stands: show Pro, not Free.
+          if (!valid) { cachedProStatus = true; panel.sendProStatus(true); }
+          vscode.window.showInformationMessage('\uD83C\uDF89 License activated! Pro features are on.');
         }
       } catch {
         validating.dispose();
@@ -990,6 +1040,13 @@ export function activate(context: vscode.ExtensionContext) {
     }),
 
     vscode.commands.registerCommand('sendtoai.deactivateLicense', async () => {
+      // The key must leave the settings too: with it still there, the next
+      // start would see "a key, no activation" and quietly take the slot back.
+      const forgetKey = async () => {
+        try {
+          await vscode.workspace.getConfiguration('sendtoai').update('licenseKey', undefined, vscode.ConfigurationTarget.Global);
+        } catch { /* settings not writable: the slot is free either way */ }
+      };
       const key = getLicenseKey();
       if (!LICENSE_RE.test(key)) {
         vscode.window.showInformationMessage('SendToAI: No Pro license configured on this machine.');
@@ -1009,6 +1066,7 @@ export function activate(context: vscode.ExtensionContext) {
         await context.globalState.update('sendtoai.licenseCache', undefined);
         cachedProStatus = false;
         panel.sendProStatus(false);
+        await forgetKey();
         vscode.window.showInformationMessage('SendToAI: Local license cleared.');
         return;
       }
@@ -1028,8 +1086,9 @@ export function activate(context: vscode.ExtensionContext) {
           await context.globalState.update('sendtoai.licenseCache', undefined);
           cachedProStatus = false;
           panel.sendProStatus(false);
+          await forgetKey();
           vscode.window.showInformationMessage(
-            'SendToAI: License deactivated on this machine. You can now activate it elsewhere.'
+            'SendToAI: License deactivated on this machine. You can now activate it elsewhere. To use Pro here again, enter the key from your purchase e-mail.'
           );
         } else {
           vscode.window.showErrorMessage('SendToAI: Deactivation failed. Contact support@sendtoai.dev.');

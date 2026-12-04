@@ -106,3 +106,17 @@ test('gitignore compilation refuses patterns that would backtrack', () => {
   for (let i = 0; i < 200; i++) { matchesGitignore('x', [r], deep); }
   assert.ok(Date.now() - t0 < 500, 'deep paths must match in linear time');
 });
+
+test('compactSource keeps # lines inside Python triple-quoted strings', () => {
+  const py = [
+    'PROMPT = """',
+    '# Heading in a prompt',
+    'body',
+    '"""',
+    '# a real comment',
+    "y = '''one-liner''' # trailing",
+    '# another comment',
+    'z = 2',
+  ].join('\n');
+  assert.equal(compactSource(py, '.py'), ['PROMPT = """', '# Heading in a prompt', 'body', '"""', "y = '''one-liner''' # trailing", 'z = 2'].join('\n'));
+});
