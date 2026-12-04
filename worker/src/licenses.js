@@ -10,6 +10,8 @@
 // does not know yet is asked there and remembered, so a key bought five
 // minutes ago works before the next import has run.
 
+import { applyOp } from './ops.js';
+
 const LS_API = 'https://api.lemonsqueezy.com/v1';
 const LS_TIMEOUT_MS = 5000;
 
@@ -50,13 +52,30 @@ export async function putRecord(kv, record) {
   await kv.put(kvName(record.key), JSON.stringify(record));
 }
 
+/**
+ * Apply one change (src/ops.js) to a stored record. Through the Durable Object
+ * this is atomic; on a plain KV namespace (tests, or no binding) it is a
+ * read-modify-write. Returns { record, changed, error? }; record is null when
+ * the key is not stored.
+ */
+export async function updateRecord(kv, key, op) {
+  const name = kvName(key);
+  if (typeof kv.update === 'function') { return kv.update(name, op); }
+  const raw = await kv.get(name);
+  if (raw === null || raw === undefined) { return { record: null, changed: false, error: 'missing' }; }
+  const record = JSON.parse(raw);
+  const out = applyOp(record, op);
+  if (out.changed) { await kv.put(name, JSON.stringify(record)); }
+  return { record, changed: out.changed, ...(out.error ? { error: out.error } : {}) };
+}
+
 /** Mark a key disabled in the store, creating the record if it is not there yet. */
-export async function markDisabled(kv, lsKey) {
+export async function markDisabled(kv, lsKey, reason = 'refund') {
   const attrs = lsKey?.attributes;
   if (!kv || !attrs?.key) { return; }
-  const existing = await getRecord(kv, attrs.key);
-  if (existing?.disabled) { return; }
-  await putRecord(kv, { ...(existing ?? recordFromLs(lsKey, [])), disabled: true });
+  const r = await updateRecord(kv, attrs.key, { type: 'disable', reason });
+  if (r.record) { return; }
+  await putRecord(kv, { ...recordFromLs(lsKey, []), disabled: true, disabled_reason: reason });
 }
 
 function recordFromLs(lsKey, instances) {
@@ -120,7 +139,14 @@ async function askLs(op, params, flag, fetchImpl) {
 /** Remember a key Lemon Squeezy has just vouched for. */
 async function learnFromLs(kv, key, data) {
   if (!PRODUCT_IDS.has(data.meta?.product_id)) { return null; }
-  const record = (await getRecord(kv, key)) ?? {
+  const inst = data.instance?.id
+    ? { id: data.instance.id, name: data.instance.name ?? '', created_at: data.instance.created_at ?? null, src: 'ls' }
+    : null;
+  if (await getRecord(kv, key)) {
+    if (!inst) { return getRecord(kv, key); }
+    return (await updateRecord(kv, key, { type: 'learn-instance', instance: inst })).record;
+  }
+  const record = {
     key: data.license_key?.key ?? key,
     id: data.license_key?.id ?? null,
     disabled: false,
@@ -131,14 +157,9 @@ async function learnFromLs(kv, key, data) {
     email: data.meta.customer_email ?? null,
     source: 'ls',
     created_at: data.license_key?.created_at ?? null,
-    instances: [],
+    instances: inst ? [inst] : [],
     removed: [],
   };
-  const inst = data.instance;
-  if (inst?.id && !record.instances.some(i => i.id === inst.id)) {
-    record.instances.push({ id: inst.id, name: inst.name ?? '', created_at: inst.created_at ?? null, src: 'ls' });
-    record.removed = record.removed.filter(id => id !== inst.id);
-  }
   await putRecord(kv, record);
   return record;
 }
@@ -176,7 +197,15 @@ export async function handleLicense(op, request, env, fetchImpl = fetch) {
 
   // A key this store has never seen: Lemon Squeezy decides while it still can.
   if (!record) {
-    if (!fallbackOn(env)) { return json(body(flag, false, null, null, MSG.notFound), 404); }
+    if (!fallbackOn(env)) {
+      // Lemon Squeezy is gone. A machine that was working must not lose Pro
+      // because its key is missing here (an import that stopped half-way): for
+      // validate, "not in the store" is no verdict, and the extension keeps
+      // what it last verified. A key nobody ever verified gains nothing from
+      // that. A NEW activation of an unknown key is refused outright.
+      if (op === 'validate') { return json({ error: MSG.notFound }, 404); }
+      return json(body(flag, false, null, null, MSG.notFound), 404);
+    }
     const params = { license_key: key };
     if (instanceId) { params.instance_id = instanceId; }
     if (instanceName) { params.instance_name = instanceName; }
@@ -192,13 +221,15 @@ export async function handleLicense(op, request, env, fetchImpl = fetch) {
   if (op === 'activate') {
     if (record.disabled) { return json(body(flag, false, record, null, MSG.disabled), 400); }
     if (!instanceName) { return json(body(flag, false, record, null, 'The instance_name field is required.'), 400); }
-    if (record.activation_limit !== null && record.instances.length >= record.activation_limit) {
-      return json(body(flag, false, record, null, MSG.limit), 400);
-    }
     const instance = { id: crypto.randomUUID(), name: instanceName, created_at: new Date().toISOString(), src: 'own' };
-    record.instances.push(instance);
-    await putRecord(kv, record);
-    return json(body(flag, true, record, instance));
+    // The limit is checked where the slot is taken, so two machines activating
+    // at the same moment each get their own slot or a clear refusal.
+    const r = await updateRecord(kv, key, { type: 'activate', instance });
+    const now = r.record ?? record;
+    if (r.error === 'disabled') { return json(body(flag, false, now, null, MSG.disabled), 400); }
+    if (r.error === 'limit') { return json(body(flag, false, now, null, MSG.limit), 400); }
+    if (r.error) { throw new Error(`activate: ${r.error}`); }
+    return json(body(flag, true, now, instance));
   }
 
   if (op === 'validate') {
@@ -222,17 +253,17 @@ export async function handleLicense(op, request, env, fetchImpl = fetch) {
   if (!known) {
     if (fallbackOn(env) && instanceId) {
       const data = await askLs('deactivate', { license_key: key, instance_id: instanceId }, 'deactivated', fetchImpl);
-      if (data?.deactivated === true) {
-        if (!record.removed.includes(instanceId)) { record.removed.push(instanceId); await putRecord(kv, record); }
-        return json(body(flag, true, record, null));
+      // Lemon Squeezy could not be asked: no verdict, try again later.
+      if (!data) { return json({ error: MSG.unavailable }, 503); }
+      if (data.deactivated === true) {
+        const r = await updateRecord(kv, key, { type: 'deactivate', instanceId });
+        return json(body(flag, true, r.record ?? record, null));
       }
     }
     return json(body(flag, false, record, null, MSG.instance), 400);
   }
-  record.instances = record.instances.filter(i => i.id !== instanceId);
-  if (!record.removed.includes(instanceId)) { record.removed.push(instanceId); }
-  await putRecord(kv, record);
-  return json(body(flag, true, record, null));
+  const r = await updateRecord(kv, key, { type: 'deactivate', instanceId });
+  return json(body(flag, true, r.record ?? record, null));
 }
 
 // ── Import from Lemon Squeezy ─────────────────────────────────────────────────
@@ -248,6 +279,8 @@ async function listAll(path, apiKey, fetchImpl) {
     out.push(...(data.data ?? []));
     url = data.links?.next ?? null;
   }
+  // A silently truncated list would look like "these activations are gone".
+  if (url) { throw new Error(`list ${path}: more than 40 pages, refusing a partial import`); }
   return out;
 }
 
@@ -255,8 +288,13 @@ async function listAll(path, apiKey, fetchImpl) {
  * Copy every key and activation of our product from Lemon Squeezy into the
  * store. Safe to run repeatedly: it never deletes a key, never revives an
  * instance deactivated here, never touches instances created here, and only
- * writes records that changed. While it runs, the Lemon Squeezy dashboard
- * stays the place to disable or re-enable a key; the store follows it.
+ * writes records that changed.
+ *
+ * It only ever ADDS trust. A key Lemon Squeezy reports as disabled is not
+ * disabled here (refunds and disputes arrive through the webhook; anything
+ * else is POST /admin/record), and if Lemon Squeezy returns no activations at
+ * all while the store has some, the stored ones are kept: a service that is
+ * shutting down must not be able to switch off every customer.
  */
 export async function importFromLemonSqueezy(env, fetchImpl = fetch) {
   if (!env.LICENSES) { throw new Error('LICENSES KV binding is missing'); }
@@ -273,21 +311,21 @@ export async function importFromLemonSqueezy(env, fetchImpl = fetch) {
     byKeyId.set(String(a.license_key_id), list);
   }
 
+  const keepLs = byKeyId.size === 0;   // no activations listed at all: do not trust that
   const counts = { total: keys.length, added: 0, updated: 0, unchanged: 0, disabled: 0, instances: 0 };
+  if (keepLs) { counts.kept_stored_activations = true; }
   for (const lsKey of keys) {
     const remote = byKeyId.get(String(lsKey.id)) ?? [];
-    const existing = await getRecord(env.LICENSES, lsKey.attributes.key);
-    const next = recordFromLs(lsKey, remote);
-    if (existing) {
-      next.removed = existing.removed ?? [];
-      const own = (existing.instances ?? []).filter(i => i.src === 'own');
-      next.instances = [...remote.filter(i => !next.removed.includes(i.id)), ...own];
-    }
-    if (next.disabled) { counts.disabled++; }
-    counts.instances += next.instances.length;
-    if (existing && JSON.stringify(existing) === JSON.stringify(next)) { counts.unchanged++; continue; }
-    await putRecord(env.LICENSES, next);
-    if (existing) { counts.updated++; } else { counts.added++; }
+    const fromLs = recordFromLs(lsKey, remote);
+    const r = await updateRecord(env.LICENSES, lsKey.attributes.key, { type: 'import', fromLs, keepLs });
+    let stored = r.record;
+    if (!stored) {
+      stored = fromLs;
+      await putRecord(env.LICENSES, stored);
+      counts.added++;
+    } else if (r.changed) { counts.updated++; } else { counts.unchanged++; }
+    if (stored.disabled) { counts.disabled++; }
+    counts.instances += stored.instances.length;
   }
   return counts;
 }

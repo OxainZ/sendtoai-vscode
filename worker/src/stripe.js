@@ -4,6 +4,7 @@
 //   - checkout.session.completed / async_payment_succeeded → issue a key
 //   - GET /thanks?session_id=…  → the buyer's key, shown right after paying
 //   - charge.refunded (full) / charge.dispute.created     → disable the key
+//   - charge.dispute.closed (won / withdrawn)             → enable it again
 //
 // Everything comes from the signed webhook, so no Stripe API key is stored
 // here. The key is DERIVED from the Checkout Session id (HMAC with
@@ -15,7 +16,7 @@
 //          discounts, in the original USD price) is the Team pack. Default 3000:
 //          Pro is $14.99, Team is $39.
 
-import { getRecord, putRecord, PRODUCT_ID } from './licenses.js';
+import { getRecord, putRecord, updateRecord, PRODUCT_ID } from './licenses.js';
 
 const SIGNATURE_TOLERANCE_S = 300;
 export const PRO_ACTIVATIONS = 5;
@@ -59,6 +60,12 @@ export async function keyForSession(secret, sessionId) {
 // buyer may pay in their own currency; currency_conversion keeps the original
 // USD figures, so the decision never depends on exchange rates.
 export function isTeamPurchase(session, env = {}) {
+  // The payment links carry metadata.sendtoai_plan, which Stripe copies to
+  // every Checkout Session they create. That is the plan the buyer chose,
+  // whatever the currency, discount or quantity; the amount is the fallback.
+  const plan = String(session.metadata?.sendtoai_plan ?? '').toLowerCase();
+  if (plan === 'team') { return true; }
+  if (plan === 'pro') { return false; }
   const conv = session.currency_conversion;
   const currency = String(conv?.source_currency ?? session.currency ?? '').toLowerCase();
   const subtotal = conv?.amount_subtotal ?? session.amount_subtotal;
@@ -83,15 +90,28 @@ export async function findForSession(sessionId, env) {
 export async function issueFromSession(session, env) {
   if (!SESSION_RE.test(session?.id ?? '')) { throw new Error('bad session id'); }
   if (!env.LICENSES) { throw new Error('LICENSES KV binding is missing'); }
+  const paymentIntent = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null;
   const found = await findForSession(session.id, env);
-  if (found) { return found; }
-  if (session.status !== 'complete' || session.payment_status !== 'paid') { return { pending: true }; }
+  if (found) {
+    // A retry after a half-finished first delivery: make sure the refund lookup exists.
+    const pi = found.record.payment_intent ?? paymentIntent;
+    if (pi) { await env.LICENSES.put(`pi:${pi}`, found.key); }
+    return found;
+  }
+  // A 100%-off code completes with nothing to pay; that is still a sale.
+  const paid = session.payment_status === 'paid' || session.payment_status === 'no_payment_required';
+  if (session.status !== 'complete' || !paid) { return { pending: true }; }
+  // Live service: a sandbox checkout must not mint a key that works for real.
+  if (String(env.REQUIRE_LIVEMODE ?? '').toLowerCase() === 'on' && session.livemode !== true) { return { pending: true, sandbox: true }; }
 
   const key = await keyForSession(env.KEYGEN_SECRET, session.id);
+  // A refund or dispute that arrived BEFORE this event left a marker.
+  const revoked = paymentIntent ? await env.LICENSES.get(`revoked:${paymentIntent}`) : null;
   const record = {
     key,
     id: null,
-    disabled: false,
+    disabled: !!revoked,
+    ...(revoked ? { disabled_reason: revoked } : {}),
     activation_limit: isTeamPurchase(session, env) ? TEAM_ACTIVATIONS : PRO_ACTIVATIONS,
     product_id: PRODUCT_ID,
     variant_id: null,
@@ -99,21 +119,25 @@ export async function issueFromSession(session, env) {
     email: session.customer_details?.email ?? null,
     source: 'stripe',
     livemode: session.livemode === true,
-    payment_intent: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null,
+    payment_intent: paymentIntent,
     created_at: new Date((session.created ?? Date.now() / 1000) * 1000).toISOString(),
     instances: [],
     removed: [],
   };
+  // Lookup first: if the record write then fails, the retry redoes both.
+  if (paymentIntent) { await env.LICENSES.put(`pi:${paymentIntent}`, key); }
   await putRecord(env.LICENSES, record);
-  if (record.payment_intent) { await env.LICENSES.put(`pi:${record.payment_intent}`, key); }
   return { key, record };
 }
 
 // ── Key e-mail (Resend) ───────────────────────────────────────────────────────
 // Sent once per key, after it is issued. Optional: without RESEND_API_KEY the
-// thank-you page is the only delivery. A temporary failure throws, so the
-// webhook answers 500 and Stripe re-delivers; a permanent one (bad address,
-// unverified domain) is recorded and not retried.
+// thank-you page is the only delivery. A temporary failure (429, 5xx,
+// network) throws, so the webhook answers 500 and Stripe re-delivers. An
+// address Resend refuses (400, 422) is permanent and recorded. Anything else
+// (a wrong API key, an unverified domain) is OUR configuration: it is noted,
+// the webhook still succeeds, and the e-mail is tried again when the buyer's
+// key page is opened, so fixing the configuration is enough.
 
 const RESEND_API = 'https://api.resend.com/emails';
 const SITE_FROM = 'Send to AI <keys@sendtoai.dev>';
@@ -165,29 +189,44 @@ export async function emailKey(record, env, fetchImpl = fetch) {
       body: JSON.stringify({ from: env.EMAIL_FROM ?? SITE_FROM, to: [record.email], reply_to: 'support@sendtoai.dev', ...msg }),
     });
   } catch (e) { throw new Error(`send key email: ${e}`); }
+  // Patches, never whole-record writes: the buyer may be activating right now.
   if (res.ok) {
     record.emailed_at = new Date().toISOString();
-    await putRecord(env.LICENSES, record);
+    await updateRecord(env.LICENSES, record.key, { type: 'patch', fields: { emailed_at: record.emailed_at, email_last_error: null } });
     return 'sent';
   }
   if (res.status === 429 || res.status >= 500) { throw new Error(`send key email: HTTP ${res.status}`); }
   let detail = '';
   try { detail = (await res.json())?.message ?? ''; } catch { /* no body */ }
-  record.email_error = `HTTP ${res.status} ${detail}`.trim().slice(0, 200);
-  await putRecord(env.LICENSES, record);
+  const note = `HTTP ${res.status} ${detail}`.trim().slice(0, 200);
+  const permanent = res.status === 400 || res.status === 422;
+  console.error(JSON.stringify({ event: 'key-email', status: res.status, permanent, detail: detail.slice(0, 120) }));
+  await updateRecord(env.LICENSES, record.key, { type: 'patch', fields: permanent ? { email_error: note } : { email_last_error: note } });
   return 'failed';
 }
 
 /** Disable the key bought with a PaymentIntent. Returns 'disabled' | 'already-disabled' | 'not-found'. */
-export async function revokeForPaymentIntent(paymentIntent, env) {
+export async function revokeForPaymentIntent(paymentIntent, env, reason = 'refund') {
   if (!paymentIntent) { return 'not-found'; }
   const key = await env.LICENSES.get(`pi:${paymentIntent}`);
-  const record = key ? await getRecord(env.LICENSES, key) : null;
-  if (!record) { return 'not-found'; }
-  if (record.disabled) { return 'already-disabled'; }
-  record.disabled = true;
-  await putRecord(env.LICENSES, record);
-  return 'disabled';
+  const r = key ? await updateRecord(env.LICENSES, key, { type: 'disable', reason }) : null;
+  if (!r?.record) {
+    // The sale's own event has not arrived yet (or failed half-way). Leave a
+    // marker so the key is born disabled when it does.
+    await env.LICENSES.put(`revoked:${paymentIntent}`, reason);
+    return 'not-found';
+  }
+  return r.changed ? 'disabled' : 'already-disabled';
+}
+
+/** A dispute the buyer lost or withdrew: undo the disable it caused. Returns 'enabled' | 'unchanged' | 'not-found'. */
+export async function restoreAfterDispute(paymentIntent, env) {
+  if (!paymentIntent) { return 'not-found'; }
+  if (await env.LICENSES.get(`revoked:${paymentIntent}`) === 'dispute') { await env.LICENSES.put(`revoked:${paymentIntent}`, ''); }
+  const key = await env.LICENSES.get(`pi:${paymentIntent}`);
+  const r = key ? await updateRecord(env.LICENSES, key, { type: 'enable-if', reason: 'dispute' }) : null;
+  if (!r?.record) { return 'not-found'; }
+  return r.changed ? 'enabled' : 'unchanged';
 }
 
 function json(body, status = 200) {
@@ -209,7 +248,8 @@ export async function handleStripeWebhook(request, env, fetchImpl = fetch) {
     if (type === 'checkout.session.completed' || type === 'checkout.session.async_payment_succeeded') {
       const r = await issueFromSession(obj, env);
       const email = r.pending ? 'skipped' : await emailKey(r.record, env, fetchImpl);
-      console.log(JSON.stringify({ event: type, session: obj.id, issued: !r.pending, email, livemode: event.livemode }));
+      // The session id opens the key page, so only its tail is logged.
+      console.log(JSON.stringify({ event: type, session: String(obj.id).slice(-6), issued: !r.pending, email, livemode: event.livemode, ...(r.sandbox ? { sandbox: true } : {}) }));
       return json({ ok: true, issued: !r.pending, ...(email === 'skipped' ? {} : { email }) });
     }
     if (type === 'charge.refunded') {
@@ -222,7 +262,14 @@ export async function handleStripeWebhook(request, env, fetchImpl = fetch) {
       return json({ ok: true, status });
     }
     if (type === 'charge.dispute.created') {
-      const status = await revokeForPaymentIntent(pi(obj.payment_intent), env);
+      const status = await revokeForPaymentIntent(pi(obj.payment_intent), env, 'dispute');
+      console.log(JSON.stringify({ event: type, payment_intent: pi(obj.payment_intent), status }));
+      return json({ ok: true, status });
+    }
+    if (type === 'charge.dispute.closed') {
+      // won = decided for us; warning_closed = an inquiry that never became a chargeback.
+      if (!['won', 'warning_closed'].includes(obj.status)) { return json({ ok: true, ignored: `dispute ${obj.status}` }); }
+      const status = await restoreAfterDispute(pi(obj.payment_intent), env);
       console.log(JSON.stringify({ event: type, payment_intent: pi(obj.payment_intent), status }));
       return json({ ok: true, status });
     }
@@ -258,7 +305,7 @@ export function activateLinks(key) {
     `<a class="btn${i ? ' alt' : ''}" href="${scheme}://oxainz.sendtoai/activate?key=${q}">Activate in ${name}</a>`).join(' ');
 }
 
-export async function handleThanks(url, env) {
+export async function handleThanks(url, env, fetchImpl = fetch) {
   const sessionId = url.searchParams.get('session_id') ?? '';
   if (!SESSION_RE.test(sessionId)) {
     return page('Send to AI', '<h1>Link not recognised</h1><p>Email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt and we will send your key.</p>', 404);
@@ -266,12 +313,20 @@ export async function handleThanks(url, env) {
   let r;
   try { r = await findForSession(sessionId, env); }
   catch (e) {
-    console.error(JSON.stringify({ event: 'thanks', session: sessionId, error: String(e) }));
+    console.error(JSON.stringify({ event: 'thanks', session: sessionId.slice(-6), error: String(e) }));
     return page('Send to AI', '<h1>Almost there</h1><p>We could not load your key just now. Refresh this page in a minute, or email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt.</p>', 503);
   }
   if (!r) {
     // Stripe's webhook usually lands within seconds of the redirect.
     return page('Send to AI', '<h1>Confirming your payment…</h1><p>This page refreshes by itself; your key appears here in a few seconds. If it has not after a few minutes, email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt.</p>', 202, true);
+  }
+  if (r.record.disabled) {
+    return page('Send to AI', '<h1>This purchase was refunded</h1><p>Its license key is no longer active. If that is not what you expected, email <a href="mailto:support@sendtoai.dev">support@sendtoai.dev</a> with your receipt.</p>');
+  }
+  // The key e-mail did not go out with the webhook (our configuration at the
+  // time): try once more now. Never let it break the page.
+  if (r.record.email && !r.record.emailed_at && !r.record.email_error) {
+    try { await emailKey(r.record, env, fetchImpl); } catch (e) { console.error(JSON.stringify({ event: 'thanks-email', error: String(e) })); }
   }
   const team = r.record.activation_limit >= TEAM_ACTIVATIONS;
   return page(team ? 'Your Send to AI Team pack key' : 'Your Send to AI Pro key', `

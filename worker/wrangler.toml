@@ -17,6 +17,8 @@ id = "5947ab98e535479cb5c5983e07e53f9a"
 # "on": keys or activations this store has not seen yet are checked with
 # Lemon Squeezy and remembered. Set to "off" after 2027-03-31.
 LS_FALLBACK = "on"
+# "on": only live Stripe checkouts get a key. Set to "off" to test with a sandbox.
+REQUIRE_LIVEMODE = "on"
 
 [triggers]
 # Daily import from Lemon Squeezy (keys sold there until the checkout moves).

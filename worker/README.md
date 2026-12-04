@@ -82,7 +82,8 @@ curl -X POST -H "Content-Type: application/json" -d '{"license_key":"<KEY>"}' ht
 - The public license endpoints never return a buyer's name or e-mail.
 - The import never deletes a key, never revives an activation that was
   deactivated here, and only writes records that changed. While it runs, the
-  Lemon Squeezy dashboard remains the place to disable or re-enable a key.
+  import only adds: it never disables a key and never drops activations when
+  Lemon Squeezy lists none. Use `POST /admin/record` to disable or re-enable.
 - Webhooks: `X-Signature` (HMAC-SHA256 hex of the raw body) is verified in
   constant time; anything else gets `401`. Only a **full** refund disables
   keys. Any API failure returns `500` so Lemon Squeezy retries (3 attempts).
@@ -90,13 +91,23 @@ curl -X POST -H "Content-Type: application/json" -d '{"license_key":"<KEY>"}' ht
 
 ## Support tasks
 
-Look a key up, or edit its record (for example `"disabled": true`, or remove an
-entry from `instances` to free a slot):
+Look at or repair one customer's record with `POST /admin/record` (same
+`ADMIN_TOKEN` as the import). The change is made in the Durable Object, which
+is what the extension is answered from:
 
 ```
-npx wrangler@4 kv key get  --binding LICENSES --remote "k:<key in lower case>"
-npx wrangler@4 kv key put  --binding LICENSES --remote "k:<key in lower case>" '<json>'
+curl -X POST https://sendtoai-refund-hook.<you>.workers.dev/admin/record   -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"key":"XXXXXXXX-…"}'
 ```
+
+| Body (with `"key"`) | Effect |
+|---|---|
+| nothing else | show the record |
+| `"disabled": false` / `true` | re-enable / disable the key |
+| `"activation_limit": 10` | change the seat count |
+| `"remove_instance": "<instance id>"` | free one activation slot |
+
+`wrangler kv key get --binding LICENSES --remote "k:<key in lower case>"` reads
+the backup copy. Editing KV by hand changes nothing: use the endpoint.
 
 ## Stripe (Managed Payments)
 
@@ -106,7 +117,8 @@ webhook.
 
 - Webhook endpoint: `https://sendtoai-refund-hook.<you>.workers.dev/stripe/webhook`,
   events `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
-  `charge.refunded`, `charge.dispute.created`. Its signing secret goes in
+  `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed` (a dispute
+  you win, or an inquiry that is withdrawn, re-enables the key). Its signing secret goes in
   `npx wrangler@4 secret put STRIPE_WEBHOOK_SECRET`.
 - `KEYGEN_SECRET`: keys are derived from the Checkout Session id with it.
   Set once, never change.
@@ -114,8 +126,11 @@ webhook.
   `https://sendtoai-refund-hook.<you>.workers.dev/thanks?session_id={CHECKOUT_SESSION_ID}`.
   Links created by the migration toolkit cannot be edited in the dashboard;
   create new ones there instead (with "Enable Managed Payments" ticked).
-- Team pack vs Pro is decided by the original USD price: at least
-  `TEAM_MIN_USD_CENTS` (default 3000) is Team, 25 activations; else Pro, 5.
+- Team pack vs Pro: the payment link's metadata `sendtoai_plan` (`team` or
+  `pro`), which Stripe copies to each Checkout Session. Without it, the
+  original USD price decides: at least `TEAM_MIN_USD_CENTS` (default 3000) is
+  Team, 25 activations; else Pro, 5.
+- `REQUIRE_LIVEMODE = "on"` (wrangler.toml): sandbox checkouts get no key.
 
 **Going live:** create the same webhook endpoint in live mode and put ITS
 signing secret in `STRIPE_WEBHOOK_SECRET` (that also stops sandbox events from
@@ -126,7 +141,7 @@ purchases first so their keys are disabled.
 
 Records live in a Durable Object (`LicenseStore`, strongly consistent), with
 a copy of every write in the `LICENSES` KV namespace. KV alone is eventually
-consistent and returned stale records for activate-then-validate. The
-`wrangler kv` commands above read the backup copy; to change a record, edit it
-in KV and it is NOT picked up by the Durable Object, so ask for a support
-endpoint instead of editing by hand.
+consistent and returned stale records for activate-then-validate. A failed KV
+write is logged and never fails a request. Changes to a record run inside the
+Durable Object one at a time (`src/ops.js`), so concurrent requests for the
+same key cannot overwrite each other.

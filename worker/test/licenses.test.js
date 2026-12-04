@@ -68,7 +68,7 @@ test('a disabled key is refused; an unknown instance says "instance" so the exte
   assert.equal((await call('activate', { license_key: KEY, instance_name: 'x' }, env)).body.activated, false);
 });
 
-test('unknown key: no verdict (503) while Lemon Squeezy cannot be asked, a firm "not found" once fallback is off', async () => {
+test('unknown key: no verdict while Lemon Squeezy cannot be asked; once fallback is off, validate stays no-verdict and activate is refused', async () => {
   const on = { LICENSES: memoryKv() };
   assert.equal((await call('validate', { license_key: OTHER, instance_id: 'i' }, on, lsDown)).status, 503);
   assert.equal((await call('activate', { license_key: OTHER, instance_name: 'n' }, on, lsGone)).status, 503);
@@ -76,7 +76,9 @@ test('unknown key: no verdict (503) while Lemon Squeezy cannot be asked, a firm 
   const off = { LICENSES: memoryKv(), LS_FALLBACK: 'off' };
   const r = await call('validate', { license_key: OTHER, instance_id: 'i' }, off, lsDown);
   assert.equal(r.status, 404);
-  assert.equal(r.body.valid, false);
+  assert.equal('valid' in r.body, false, 'no boolean: a machine that was working keeps Pro if its key is missing from the store');
+  const act = await call('activate', { license_key: OTHER, instance_name: 'n' }, off, lsDown);
+  assert.equal(act.body.activated, false, 'a new activation of an unknown key is a firm no');
 
   assert.equal((await call('validate', { license_key: 'garbage' }, on)).body.valid, false, 'malformed keys never reach Lemon Squeezy');
   assert.equal((await call('validate', { license_key: KEY }, {})).status, 503, 'missing KV binding is no verdict, not "invalid"');
