@@ -7,8 +7,8 @@ const { GIFEncoder, quantize, applyPalette } = require('gifenc');
 
 const frames = path.join(__dirname, 'frames');
 const out = path.resolve(__dirname, '..', '..', 'images', 'demo.gif');
-const TARGET_W = 840;
-const MAX_FPS = 5;
+const TARGET_W = Number(process.env.DEMO_W) || 960;
+const MAX_FPS = Number(process.env.DEMO_FPS) || 5;
 const INSET = 12;          // px trimmed on every side: Windows window rects include an invisible border
 const SKIP_BEFORE_MS = 3000; // startup notifications before the panel has rendered
 
@@ -65,8 +65,22 @@ function downscale(png, w) {
   return { data: outBuf, width: w, height: h };
 }
 
-const gif = GIFEncoder();
-let last = null, lastTs = null, written = 0, pendingDelay = 0;
+// Captions sit in their own strip above the window, so they never cover the code.
+const BAND = 128;          // px at capture scale
+const BAND_RGB = [24, 24, 24];   // Dark Modern title bar
+function withBand(png, cap) {
+  const w = png.width, h = png.height + BAND;
+  const data = Buffer.alloc(w * h * 4);
+  for (let i = 0; i < w * BAND; i++) { data[i * 4] = BAND_RGB[0]; data[i * 4 + 1] = BAND_RGB[1]; data[i * 4 + 2] = BAND_RGB[2]; data[i * 4 + 3] = 255; }
+  Buffer.from(png.data.buffer, png.data.byteOffset, png.data.length).copy(data, w * BAND * 4);
+  const out = { width: w, height: h, data };
+  if (cap) { composite(out, cap.png, Math.round((w - cap.png.width) / 2), Math.round((BAND - cap.png.height) / 2)); }
+  return out;
+}
+
+// Pass 1: pick the frames and their delays.
+const picked = [];
+let last = null, lastTs = null;
 const minGap = 1000 / MAX_FPS;
 for (let i = 0; i < files.length; i++) {
   const t = ts(files[i]);
@@ -76,24 +90,42 @@ for (let i = 0; i < files.length; i++) {
   if (lastTs !== null && t - lastTs < minGap) { continue; }
   const png = crop(PNG.sync.read(fs.readFileSync(path.join(frames, files[i]))), INSET);
   const cap = captions.find(c => t >= c.from && t <= c.to);
-  if (cap) {
-    // top of the editor area (right of the ~505 px sidebar at 1600 wide), clear of the bottom-right toasts
-    const sidebar = Math.round(png.width * 0.316);
-    composite(png, cap.png, sidebar + Math.round((png.width - sidebar - cap.png.width) / 2), 96);
-  }
-  const w = Math.min(TARGET_W, png.width);
-  const img = downscale(png, w);
+  const framed = withBand(png, cap);
+  const img = downscale(framed, Math.min(TARGET_W, framed.width));
   const same = last && Buffer.compare(Buffer.from(img.data), Buffer.from(last.data)) === 0;
-  if (same) { pendingDelay += t - lastTs; lastTs = t; continue; }
+  if (same) { picked[picked.length - 1].delay += t - lastTs; lastTs = t; continue; }
   const next = files.slice(i + 1).find(f => ts(f) - t >= minGap);
-  let delay = next ? ts(next) - t : 1500;
-  delay += pendingDelay; pendingDelay = 0;
-  const palette = quantize(img.data, 256);
-  const index = applyPalette(img.data, palette);
-  gif.writeFrame(index, img.width, img.height, { palette, delay: Math.max(60, delay) });
-  last = img; lastTs = t; written++;
+  picked.push({ img, delay: next ? ts(next) - t : 1500 });
+  last = img; lastTs = t;
+}
+if (picked.length === 0) { console.error('no frames inside the captions'); process.exit(1); }
+picked[picked.length - 1].delay = Math.max(picked[picked.length - 1].delay, 2500);   // hold the end card before looping
+
+// One palette for the whole GIF (255 colours + a transparent slot), so a pixel that
+// did not change maps to the same colour in every frame and can be left transparent.
+// Per-frame palettes drift by a shade and leave ghosts of whatever was there before.
+const px = picked[0].img.width * picked[0].img.height;
+const STEP = Math.max(1, Math.floor(picked.length * px / 3e6));
+const sample = new Uint8Array(Math.ceil(picked.length * px / STEP) * 4);
+let so = 0;
+for (let f = 0; f < picked.length; f++) {
+  const d = picked[f].img.data;
+  for (let p = (f * 7) % STEP; p < px; p += STEP) { sample[so++] = d[p * 4]; sample[so++] = d[p * 4 + 1]; sample[so++] = d[p * 4 + 2]; sample[so++] = 255; }
+}
+const palette = quantize(sample.subarray(0, so), 255);
+while (palette.length < 256) { palette.push([0, 0, 0]); }
+const colours = palette.slice(0, 255);
+
+const gif = GIFEncoder();
+let prev = null;
+for (const f of picked) {
+  const index = applyPalette(f.img.data, colours);
+  const out = Uint8Array.from(index);
+  if (prev) { for (let p = 0; p < out.length; p++) { if (index[p] === prev[p]) { out[p] = 255; } } }
+  gif.writeFrame(out, f.img.width, f.img.height, { palette, delay: Math.max(60, f.delay), transparent: !!prev, transparentIndex: 255, dispose: 1 });
+  prev = index;
 }
 gif.finish();
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, gif.bytes());
-console.log(`wrote ${out}: ${written} frames, ${(fs.statSync(out).size / 1024 / 1024).toFixed(2)} MB`);
+console.log(`wrote ${out}: ${picked.length} frames, ${(fs.statSync(out).size / 1024 / 1024).toFixed(2)} MB`);
