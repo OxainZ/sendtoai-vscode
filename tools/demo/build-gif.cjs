@@ -80,7 +80,7 @@ function withBand(png, cap) {
 
 // Pass 1: pick the frames and their delays.
 const picked = [];
-let last = null, lastTs = null, pendingDelay = 0;
+let last = null, lastTs = null;
 const minGap = 1000 / MAX_FPS;
 for (let i = 0; i < files.length; i++) {
   const t = ts(files[i]);
