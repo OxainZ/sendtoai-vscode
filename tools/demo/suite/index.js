@@ -55,6 +55,12 @@ exports.run = async function run() {
   const file = (...p) => vscode.Uri.joinPath(root, ...p);
   const clear = () => vscode.commands.executeCommand('notifications.clearAll');
   const demo = (a) => api._test.panelDemo(a);
+  // Cursor on the empty last line: on a word it greys out every other occurrence of that word.
+  const showAtEnd = async (uri) => {
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const end = doc.lineAt(doc.lineCount - 1).range.end;
+    await vscode.window.showTextDocument(doc, { preview: false, selection: new vscode.Range(end, end) });
+  };
 
   await vscode.commands.executeCommand('workbench.action.closeAllEditors');
   await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar');
@@ -66,10 +72,10 @@ exports.run = async function run() {
 
   // ── 1. Pick files, type the prompt, bundle ──────────────────────────────────
   await vscode.commands.executeCommand('sendtoai.panel.focus');
-  await vscode.window.showTextDocument(file('src', 'math.ts'), { preview: false });
+  await showAtEnd(file('src', 'math.ts'));
   await sleep(900);
   await clear();
-  caption(1, 'Pick files, type your prompt', 'ignores node_modules, lock files, secrets and anything in .gitignore');
+  caption(1, 'Copy: pick files, add your prompt', 'skips node_modules, lock files, secrets and anything in .gitignore');
   await sleep(2200);
   await demo({ type: 'prompt', text: PROMPT });
   await sleep(2400);
@@ -82,7 +88,7 @@ exports.run = async function run() {
   // ── 2. Paste into any AI chat, get the reply ────────────────────────────────
   await clear();                                                        // a toast pauses the embedded browser
   await sleep(300);
-  caption(2, 'Paste into any AI chat', 'ChatGPT, Claude, Gemini… the whole project arrives as one message');
+  caption(2, 'Paste into any AI chat', 'ChatGPT, Claude, Gemini… your files and prompt arrive as one message');
   await vscode.commands.executeCommand('simpleBrowser.show', url);
   await sleep(1000);
   Object.assign(state, { phase: 'pasted', chipName: 'sample-api-bundle.txt', chipMeta: `${files} files · ~${tokens} tokens · pasted from clipboard` });
@@ -96,7 +102,7 @@ exports.run = async function run() {
   await sleep(1400);
 
   // ── 3. Apply the reply, preview the diff ────────────────────────────────────
-  caption(3, 'Apply the reply back to your files', 'every file block becomes an edit · diff preview · one Ctrl+Z undoes it all');
+  caption(3, 'Apply the reply back to your files', 'every file block becomes an edit · preview the diff first');
   await vscode.commands.executeCommand('sendtoai.panel.focus');
   await sleep(300);
   await demo({ type: 'click', selector: '[data-arg="applyResponse"]' });
@@ -109,37 +115,13 @@ exports.run = async function run() {
   await sleep(3000);                                                    // diff previews
   await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
   await sleep(600);
-  await vscode.window.showTextDocument(file('src', 'math.ts'), { preview: false });
+  await showAtEnd(file('src', 'math.ts'));
   await sleep(2800);                                                    // edited file + "Applied 2 files"
 
-  // ── 4. Bundle Errors: the Problems panel in one paste ───────────────────────
+  // ── End card ─────────────────────────────────────────────────────────────────
   await clear();
-  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
-  await vscode.window.showTextDocument(file('src', 'routes', 'users.ts'), { preview: false });
-  await sleep(2500);                                                    // TypeScript reports the two errors
-  await vscode.commands.executeCommand('workbench.actions.view.problems');
-  await sleep(1200);
-  caption(4, 'Bundle Errors', 'grabs every file the Problems panel flags, plus the exact messages, ready to paste');
-  await vscode.commands.executeCommand('sendtoai.panel.focus');
-  await sleep(400);
-  await demo({ type: 'click', selector: '[data-arg="bundleErrors"]' });
-  await sleep(3200);                                                    // "Copied! 1 file(s) with problems + N diagnostics"
-
-  // ── 5. Pro: git diff mode, fit to window, presets ───────────────────────────
-  await clear();
-  await vscode.commands.executeCommand('workbench.action.closePanel');
-  caption(5, 'Pro: Git Changes, Fit to AI Window, presets', '$9.99 once · 5 machines · 30-day refund · free tier bundles the 50 most relevant files');
-  await demo({ type: 'scrollTop' });
-  await sleep(600);
-  await demo({ type: 'click', selector: '[data-arg="git"]' });
-  await sleep(1200);
-  await demo({ type: 'select', selector: '#windowSelect', value: '27000' });
-  await sleep(1200);
-  await demo({ type: 'click', selector: '#bundleBtn' });               // free tier → contextual upgrade banner
-  await sleep(3600);
-
-  caption(6, 'Send to AI', 'free on the VS Code Marketplace · no API key · nothing leaves your machine but the clipboard');
-  await sleep(2600);
+  caption('✓', 'Send to AI', 'free on the VS Code Marketplace · no API key, no telemetry · Pro is $14.99 once');
+  await sleep(3200);
   endCaptions();
 
   // restore the fixture

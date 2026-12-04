@@ -10,7 +10,7 @@
 
 **Copy your codebase into ChatGPT, Claude or Gemini in one paste, then apply the AI's reply back to your files, with a diff preview and undo.** No API key. No telemetry. Works with the chat you already use.
 
-<img src="images/demo.gif" alt="Send to AI in 15 seconds: the file tree is scanned, Bundle copies 5 files with a token count, the AI reply is applied with a diff preview and the edited file opens" width="960">
+<img src="images/demo.gif" alt="Send to AI in 30 seconds: pick files and type a prompt, Bundle copies them with a token count, paste into any AI chat, then Apply AI Reply writes the answer back to your files after a diff preview" width="960">
 
 <details><summary>Panel at a glance</summary>
 
