@@ -237,7 +237,7 @@ const PARITY_IGNORES = {
     '# root rules', '*.tmp', '!keep.tmp', '/rootonly.txt', 'gen/', 'docs/**/draft-*.md', '**/cache-*/',
     'logs/*', '!logs/keep.txt', 'shut/', '!shut/open.txt', 'a*b*c*d*e*f*g*h*i*j*.txt', '[Tt]humbs-?.txt',
     '/pkg/*/private/', 'deep/**', '\\#hash.txt', 'mid/**/leaf.txt', '!prec.txt', '  ', '',
-    'glue**/x.md', 'nest/pre**/**/leaf.md', '/whole**', 'star*/**x/y.md', 'reopen-*/*.cfg', '!/reopen**',
+    'glue**/x.md', 'nest/pre**/**/leaf.md', '/whole**', 'star*/**x/y.md',
   ].join('\n') + '\n',
   '.git/info/exclude': 'excluded-by-info.txt\ninfo-dir/\nprec.txt\n!rev.tmp\n',
   'pkg/api/.gitignore': 'local-secrets.ts\nlocal.vars\n/only-here.md\n!keep-me.tmp\nsub/*.md\n*.txt\n!notes.txt\n',
@@ -269,13 +269,12 @@ const PARITY_CASES = [
   ['pkg/api/sub/guide.md', true], ['pkg/api/sub/readme.md', false],               // deeper file overrides shallower
   ['pkg/api/sub/code.ts', true], ['pkg/api/code.ts', false],
   ['pkg/web/gen/w.ts', true], ['pkg/web/src/gen/w.ts', true],
-  // `**` glued to a literal start: git reads it as a real `**/` (see splitGluedGlobstar)
-  ['gluex.md', true], ['glue/x.md', true], ['glue-a/x.md', true], ['glue-a/b/c/x.md', true],
-  ['glue-a/b/y.md', false], ['gluexx.md', false], ['other/gluex.md', false],
-  ['nest/preleaf.md', true], ['nest/pre-1/leaf.md', true], ['nest/pre-1/a/b/leaf.md', true], ['nest/other/leaf.md', false],
+  // `**` right after a literal start. Only paths on which every git version agrees:
+  // what git < 2.52 ignores in addition is in the test below.
+  ['glue/x.md', true], ['glue-a/x.md', true], ['glue-a/b/y.md', false], ['gluexx.md', false], ['other/gluex.md', false],
+  ['nest/pre-1/leaf.md', true], ['nest/pre-1/a/b/leaf.md', true], ['nest/other/leaf.md', false],
   ['whole', true], ['whole-1/a/b.ts', true], ['src/whole', false],
-  ['reopen-1/a.cfg', false],                                                      // `!/x**` reaches below the entry
-  ['star-1/ax/y.md', true], ['star-1/a/x/y.md', false],                           // not at the literal start: `**` = `*`
+  ['star-1/ax/y.md', true], ['star-1/a/x/y.md', false],
   ['caps/UPPER.TMP', false], ['caps/KEEP.TMP', false], ['caps/GEN/z.ts', false], ['caps/THUMBS-1.TXT', false],   // case
 ];
 
@@ -345,21 +344,25 @@ test('multi-root: each workspace folder reads only its own ignore files', async 
   assert.deepEqual(await scan(b), ['only-a-ignores.ts', 'shared.ts']);
 });
 
-test('gitignore: `**` glued to a literal start spans folders, as in git', () => {
+// git < 2.52 reads `build**/x` as `build` + `**/x`; git >= 2.52 as `build*/x`.
+// A bundle must hold nothing that either of them ignores.
+test('gitignore: `**` right after a literal start excludes what any git version excludes', () => {
   const rules = (...lines) => lines.map(l => bundler.compilePattern(l, false));
   const hit = (pattern, rel) => bundler.matchesGitignore(rel.split('/').pop(), rules(pattern), rel);
-  for (const rel of ['buildx', 'build/x', 'build-a/x', 'build-a/b/c/x']) { assert.ok(hit('build**/x', rel), `build**/x must match ${rel}`); }
+  // both readings: build/x and build-a/x (2.52+), buildx and build-a/b/c/x (older)
+  for (const rel of ['build/x', 'build-a/x', 'buildx', 'build-a/b/c/x']) { assert.ok(hit('build**/x', rel), `build**/x must match ${rel}`); }
   for (const rel of ['buildxx', 'build-a/y', 'src/buildx', 'src/build/x']) { assert.ok(!hit('build**/x', rel), `build**/x must not match ${rel}`); }
   assert.ok(hit('/build**/x', 'build-a/b/x'), 'a leading slash changes nothing');
   assert.ok(hit('pkg/out**/**/**/gen.ts', 'pkg/out-1/a/gen.ts') && hit('pkg/out**/**/gen.ts', 'pkg/outgen.ts'), 'further /** groups add nothing');
-  assert.ok(hit('/tmp**', 'tmp') && hit('/tmp**', 'tmp-1') && !hit('/tmp**', 'src/tmp'), 'nothing after the **: everything that starts with the literal');
-  // a `**` that is NOT at the literal start is an ordinary `*`
+  assert.ok(hit('/tmp**', 'tmp') && hit('/tmp**', 'tmp-1') && hit('/tmp**', 'tmp-1/a/b') && !hit('/tmp**', 'src/tmp'));
+  // a `**` that is NOT at the literal start is an ordinary `*` in every version
   assert.ok(hit('*/a**/x', 'p/abc/x') && !hit('*/a**/x', 'p/a/b/x'));
   assert.ok(hit('logs/**.txt', 'logs/a.txt') && !hit('logs/**.txt', 'logs/a/b.txt'));
-  // a negated line keeps both forms
+  // a negated line brings back only what every version brings back
   const both = rules('*.md', '!keep**/x.md');
-  assert.equal(bundler.matchesGitignore('x.md', both, 'keep-a/b/x.md'), false);
-  assert.equal(bundler.matchesGitignore('keepx.md', both, 'keepx.md'), false);
+  assert.equal(bundler.matchesGitignore('x.md', both, 'keep-a/x.md'), false, 're-included by every git');
+  assert.equal(bundler.matchesGitignore('x.md', both, 'keep-a/b/x.md'), true, 're-included by git < 2.52 only: stays out');
+  assert.equal(bundler.matchesGitignore('keepx.md', both, 'keepx.md'), true, 're-included by git < 2.52 only: stays out');
   assert.equal(bundler.matchesGitignore('x.md', both, 'other/x.md'), true);
 });
 

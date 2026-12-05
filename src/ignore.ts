@@ -343,19 +343,22 @@ export interface CompiledRule {
 /** Windows and macOS file systems do not distinguish case, and neither does git there. */
 export const FOLD_CASE = process.platform === 'win32' || process.platform === 'darwin';
 
-// git compares the literal start of a path pattern as plain text and hands
-// only the remainder to its glob matcher (dir.c match_pathname). A `**` that
-// directly follows that literal start is therefore at the START of what the
-// matcher sees, and counts as a real `**/` although no slash precedes it:
-//   build**/x   matches  buildx, build/x, build-a/x and build-a/b/c/x.
-// The documented reading (`**` = `*` here) would let buildx and build-a/b/c/x
-// into a bundle that git keeps out of the repository, so git's actual
-// behaviour is reproduced as two ordinary patterns:
+// `**` directly after the literal start of a path pattern, as in `build**/x`,
+// means different things in different versions of git:
+//   • since git 2.52 (and in the documentation) it is an ordinary `*`:
+//     `build*/x`, which matches build/x and build-a/x;
+//   • before 2.52 (e.g. the 2.43 of Ubuntu 24.04) the literal start is
+//     compared as plain text and only the remainder goes to the glob matcher
+//     (dir.c match_pathname), where the `**` then stands at the start and is a
+//     real `**/`: buildx and build-a/b/c/x are ignored as well.
+// Which git the user runs is unknown, and a file their git keeps out of the
+// repository must not be bundled. So an excluding line takes the wider, older
+// reading (a superset of the newer one), written as two ordinary patterns:
 //   glued   <literal><rest>           the `**/` matched nothing
 //   spread  <literal>*/**/<rest>      it matched the segment's tail and any folders
-// With nothing after the `**`, git matches everything that starts with the
-// literal: `<literal>*` and all that lies below it (which matters for a
-// negated line such as `!/keep**`, the only way to reach below an entry).
+// and a negated line (`!keep**/x`) takes the narrower reading, so it brings
+// back only what every git brings back. Either way nothing is bundled that
+// either version ignores.
 // `p` has no leading slash. Null when the pattern has no such `**`.
 function splitGluedGlobstar(p: string): { glued: string; spread: string } | null {
   let n = 0;
@@ -415,10 +418,10 @@ export function compilePattern(raw: string, fold: boolean = FOLD_CASE): Compiled
     return { isNeg, dirOnly, fold, base: compileSegment(p, fold), segs: [], minSegs: 1, globstar: false, alt: null };
   }
   // A slash at the start or in the middle ties the pattern to the folder of its ignore file.
-  const glued = splitGluedGlobstar(p[0] === '/' ? p.slice(1) : p);
-  if (glued === null) { return compilePath(p, isNeg, dirOnly, fold); }
-  const rule = compilePath(glued.glued, isNeg, dirOnly, fold);
-  if (rule !== null) { rule.alt = compilePath(glued.spread, isNeg, dirOnly, fold); }
+  const wide = isNeg ? null : splitGluedGlobstar(p[0] === '/' ? p.slice(1) : p);
+  if (wide === null) { return compilePath(p, isNeg, dirOnly, fold); }
+  const rule = compilePath(wide.glued, isNeg, dirOnly, fold);
+  if (rule !== null) { rule.alt = compilePath(wide.spread, isNeg, dirOnly, fold); }
   return rule;
 }
 
