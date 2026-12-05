@@ -10,7 +10,7 @@
 // does not know yet is asked there and remembered, so a key bought five
 // minutes ago works before the next import has run.
 
-import { applyOp } from './ops.js';
+import { applyOp, sameInstall } from './ops.js';
 
 const LS_API = 'https://api.lemonsqueezy.com/v1';
 const LS_TIMEOUT_MS = 5000;
@@ -229,7 +229,10 @@ export async function handleLicense(op, request, env, fetchImpl = fetch) {
     if (r.error === 'disabled') { return json(body(flag, false, now, null, MSG.disabled), 400); }
     if (r.error === 'limit') { return json(body(flag, false, now, null, MSG.limit), 400); }
     if (r.error) { throw new Error(`activate: ${r.error}`); }
-    return json(body(flag, true, now, instance));
+    // Not changed and no error: this install already held a slot (see ops.js).
+    const granted = r.changed ? instance : sameInstall(now, instanceName);
+    if (!granted) { throw new Error('activate: no instance'); }
+    return json(body(flag, true, now, granted));
   }
 
   if (op === 'validate') {

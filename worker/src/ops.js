@@ -8,12 +8,28 @@
 /** Fields an admin or a webhook may set directly. */
 const PATCHABLE = new Set(['disabled', 'disabled_reason', 'activation_limit', 'emailed_at', 'email_error', 'email_last_error', 'payment_intent']);
 
+/**
+ * The activation this install already holds, if any. The extension names an
+ * install "<hostname>-<8 hex digits of an id generated once per install>", so
+ * an equal name is the same install. A name without that id ("laptop") says
+ * nothing about which machine is asking and never matches.
+ */
+export function sameInstall(record, name) {
+  if (typeof name !== 'string' || !/-[0-9a-f]{8}$/.test(name)) { return undefined; }
+  return (record.instances ?? []).find(i => i.name === name);
+}
+
 export function applyOp(record, op) {
   record.instances ??= [];
   record.removed ??= [];
   switch (op?.type) {
     case 'activate': {
       if (record.disabled) { return { changed: false, error: 'disabled' }; }
+      // The same install asking again holds its slot already: its first answer
+      // was lost on the way back (timeout, laptop lid), or two windows started
+      // together. Without this every such retry took another slot, and the
+      // one at the limit was refused although the machine was activated.
+      if (sameInstall(record, op.instance?.name)) { return { changed: false }; }
       if (record.activation_limit !== null && record.activation_limit !== undefined
         && record.instances.length >= record.activation_limit) { return { changed: false, error: 'limit' }; }
       record.instances.push(op.instance);
