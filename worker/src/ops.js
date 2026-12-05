@@ -44,8 +44,17 @@ export function applyOp(record, op) {
       return { changed };
     }
     case 'disable': {
-      // Never overwrite the reason of an earlier disable.
-      if (record.disabled) { return { changed: false, error: 'already-disabled' }; }
+      if (record.disabled) {
+        // Never overwrite the reason of an earlier disable, with one exception:
+        // a refund outranks a dispute. Once the money has gone back, the
+        // dispute closing in our favour (or an inquiry simply expiring) must
+        // not switch the key on again, and 'enable-if' goes by this reason.
+        if (op.reason === 'refund' && record.disabled_reason === 'dispute') {
+          record.disabled_reason = 'refund';
+          return { changed: true };
+        }
+        return { changed: false, error: 'already-disabled' };
+      }
       record.disabled = true;
       if (op.reason) { record.disabled_reason = op.reason; }
       return { changed: true };

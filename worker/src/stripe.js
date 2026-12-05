@@ -212,10 +212,14 @@ export async function revokeForPaymentIntent(paymentIntent, env, reason = 'refun
   const r = key ? await updateRecord(env.LICENSES, key, { type: 'disable', reason }) : null;
   if (!r?.record) {
     // The sale's own event has not arrived yet (or failed half-way). Leave a
-    // marker so the key is born disabled when it does.
-    await env.LICENSES.put(`revoked:${paymentIntent}`, reason);
+    // marker so the key is born disabled when it does. A refund marker is
+    // final: a dispute must not replace it, or winning that dispute would
+    // clear it and the refunded key would be born enabled.
+    const marker = `revoked:${paymentIntent}`;
+    if (reason === 'refund' || await env.LICENSES.get(marker) !== 'refund') { await env.LICENSES.put(marker, reason); }
     return 'not-found';
   }
+  // 'disabled' also covers a dispute-disabled key that has now been refunded.
   return r.changed ? 'disabled' : 'already-disabled';
 }
 
