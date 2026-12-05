@@ -3,212 +3,21 @@ import * as path from 'path';
 import { estimateCost } from './costEstimator';
 import { REPLY_FORMAT_INSTRUCTION } from './reply';
 import { BundleMode, OutputFormat } from './panel';
+import { IgnoreIndex, IgnoreFrame, holdsCredentials } from './ignore';
 
 // ── Ignore rules ──────────────────────────────────────────────────────────────
+// Built-in secret/noise rules and the .gitignore engine live in ./ignore.
+// Re-exported here because this module is the bundler's public surface.
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', 'dist', 'build', '.expo', 'out',
-  '.ssh', '.aws', '.kube', '.docker', '.gnupg', '.azure', '.gcloud',
-  '.vscode-test', 'coverage', '.nyc_output', '__pycache__',
-  '.pytest_cache', '.tox', 'target', 'vendor',
-  '.next', '.nuxt', '.svelte-kit', '.turbo', '.vercel',
-  'site-packages', 'dist-packages', 'lib64',
-]);
-
-// Dir name prefixes/suffixes that are always ignored (checked in shouldIgnore)
-const IGNORE_DIR_PREFIXES = ['venv', '.venv'];
-const IGNORE_DIR_SUFFIXES = ['.dist-info', '.egg-info', '.egg-link'];
-
-const IGNORE_EXTENSIONS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.tiff', '.webp', '.avif',
-  '.svg', '.woff', '.woff2', '.ttf', '.eot', '.otf',
-  '.mp3', '.mp4', '.wav', '.avi', '.mov', '.mkv', '.flac', '.ogg', '.webm',
-  '.bin', '.exe', '.dll', '.so', '.dylib', '.a', '.o',
-  '.zip', '.tar', '.gz', '.bz2', '.7z', '.rar', '.vsix', '.wasm',
-  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-  '.map',
-  // Python compiled / binary artifacts
-  '.pyc', '.pyo', '.pyd',
-  // Data / model artifacts
-  '.pkl', '.pickle', '.joblib', '.npy', '.npz', '.h5', '.hdf5', '.parquet', '.feather',
-  // Database files
-  '.db', '.sqlite', '.sqlite3',
-  // Keys, certificates, credential stores
-  '.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.der', '.ppk', '.gpg', '.kdbx',
-  // Infra state (contains secrets) and generated/bulk artifacts
-  '.tfstate', '.tfvars', '.log', '.jsonl', '.jar', '.class',
-]);
-
-const IGNORE_NAMES = new Set([
-  '.DS_Store', 'Thumbs.db', 'thumbs.db',
-  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lockb',
-  'composer.lock', 'Gemfile.lock', 'Cargo.lock', 'poetry.lock',
-]);
-
-const IGNORE_PREFIXES = ['.env'];
-// Harmless templates that the .env prefix rule would otherwise hide
-const ENV_TEMPLATE_RE = /^\.env\.(example|sample|template|dist)$/i;
-
-// Credential-bearing files that must never end up in a prompt. Matched by
-// exact lower-cased name, in addition to the extension list above.
-const SECRET_NAMES = new Set([
-  '.npmrc', '.yarnrc', '.netrc', '.pypirc', '.git-credentials', '.htpasswd',
-  'credentials.json', 'service-account.json', 'serviceaccount.json',
-  'secrets.json', 'secrets.yml', 'secrets.yaml', 'secret.yml', 'secret.yaml',
-  'kubeconfig', 'terraform.tfstate', 'terraform.tfstate.backup',
-  '.boto', '.s3cfg', 'master.key', 'credentials.yml.enc',
-  '.pgpass', 'wp-config.php', 'database.yml', 'sftp-config.json', '.ftpconfig', '.envrc',
-]);
-const SECRET_PREFIXES = ['id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519'];
+export {
+  compilePattern, matchesGitignore, shouldIgnore, isUnderIgnoredDir, parseIgnoreLines,
+  isSecretName, isSecretPath, isInCredentialDir, isBuiltinIgnored, holdsCredentials, IgnoreIndex,
+} from './ignore';
+export type { CompiledRule, PathVerdict } from './ignore';
 
 // Per-file ceiling: anything larger is a log, dump or dataset, not source.
 // Reading it would copy the whole thing into memory three or four times over.
 export const MAX_FILE_BYTES = 1_000_000;
-
-// ── .gitignore / .sendtoaiignore support ──────────────────────────────────────
-
-const MAX_IGNORE_LINES = 2000;
-
-async function loadIgnoreFile(rootUri: vscode.Uri, filename: string): Promise<string[]> {
-  try {
-    const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(rootUri, filename));
-    return new TextDecoder().decode(bytes.subarray(0, 256 * 1024)).split('\n').slice(0, MAX_IGNORE_LINES)
-      .map(l => l.trim())
-      .filter(l => l && !l.startsWith('#')); // keep negation lines (!) — handled in matchesGitignore
-  } catch { return []; }
-}
-
-// A compiled gitignore rule — regex built once at load time.
-interface CompiledRule {
-  rx:          RegExp;
-  isNeg:       boolean;
-  anchored:    boolean;
-  hasGlobstar: boolean; // whether ** appears (needs bare-name fallback)
-  needsPath:   boolean; // anchored or has slash/globstar → match against relPath
-}
-
-export // Patterns come from the project's own .gitignore, i.e. untrusted input that
-// is compiled to regexes and run against every path on panel open. Keep them
-// small and simple so no pattern can make the scan super-linear.
-const MAX_PATTERN_LEN = 256;
-const MAX_WILDCARDS   = 8;
-
-export function compilePattern(raw: string): CompiledRule | null {
-  if (raw.length > MAX_PATTERN_LEN) { return null; }
-  // collapse runs of **/ (each one is "zero or more dirs", so one is enough)
-  raw = raw.replace(/(?:\*\*\/){2,}/g, '**/');
-  if ((raw.match(/[*?]/g) || []).length > MAX_WILDCARDS) { return null; }
-  const isNeg    = raw.startsWith('!');
-  const stripped = (isNeg ? raw.slice(1) : raw).replace(/\/$/, '');
-  if (!stripped) { return null; }
-
-  const anchored = stripped.startsWith('/');
-  const p = anchored ? stripped.slice(1) : stripped;
-  if (!p) { return null; }
-
-  const hasGlobstar = p.includes('**');
-  const needsPath   = anchored || hasGlobstar || p.includes('/');
-
-  let re = '';
-  for (let i = 0; i < p.length; i++) {
-    const c = p[i];
-    if (c === '\\' && i + 1 < p.length) {
-      re += p[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    } else if (c === '*' && p[i + 1] === '*') {
-      // `**/` = zero or more directories (so **/x matches x and a/b/x);
-      // a trailing or bare `**` = anything, slashes included.
-      if (p[i + 2] === '/') { re += '(?:.*/)?'; i += 2; }
-      else { re += '.*'; i++; }
-    } else if (c === '*') {
-      re += '[^/]*';
-    } else if (c === '?') {
-      re += '[^/]';
-    } else if (c === '[') {
-      let cls = '[';
-      i++;
-      if (i < p.length && p[i] === '!') { cls += '^'; i++; }
-      if (i < p.length && p[i] === ']') { cls += ']'; i++; }
-      while (i < p.length && p[i] !== ']') { cls += p[i++]; }
-      cls += ']';
-      re += cls;
-    } else {
-      re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-  }
-  try {
-    return { rx: new RegExp(`^${re}$`), isNeg, anchored, hasGlobstar, needsPath };
-  } catch { return null; }
-}
-
-async function loadGitignorePatterns(rootUri: vscode.Uri): Promise<CompiledRule[]> {
-  const [git, sendtoai] = await Promise.all([
-    loadIgnoreFile(rootUri, '.gitignore'),
-    loadIgnoreFile(rootUri, '.sendtoaiignore'),
-  ]);
-  return [...git, ...sendtoai]
-    .map(compilePattern)
-    .filter((r): r is CompiledRule => r !== null);
-}
-
-export function matchesGitignore(name: string, rules: CompiledRule[], relPath = ''): boolean {
-  let ignored = false;
-  for (const { rx, isNeg, hasGlobstar, needsPath } of rules) {
-    if (needsPath && !relPath) { continue; }
-    const subject = needsPath ? relPath : name;
-    let hit = rx.test(subject);
-    // **-patterns also match root-level bare names (e.g. **/*.log matches debug.log)
-    if (!hit && hasGlobstar && subject === relPath) { hit = rx.test(name); }
-    if (hit) { ignored = !isNeg; }
-  }
-  return ignored;
-}
-
-// ── Core ignore logic ─────────────────────────────────────────────────────────
-
-export function shouldIgnore(name: string, isDir: boolean, gitignore: CompiledRule[], relPath = ''): boolean {
-  if (!ENV_TEMPLATE_RE.test(name)) {
-    for (const prefix of IGNORE_PREFIXES) {
-      if (name.startsWith(prefix)) { return true; }
-    }
-  }
-  if (!isDir) {
-    const lowerName = name.toLowerCase();
-    if (SECRET_NAMES.has(lowerName)) { return true; }
-    if (SECRET_PREFIXES.some(p => lowerName.startsWith(p))) { return true; }
-  }
-  if (matchesGitignore(name, gitignore, relPath)) { return true; }
-  if (isDir) {
-    if (IGNORE_DIRS.has(name)) { return true; }
-    const lower = name.toLowerCase();
-    if (IGNORE_DIR_PREFIXES.some(p => lower.startsWith(p))) { return true; }
-    if (IGNORE_DIR_SUFFIXES.some(s => lower.endsWith(s))) { return true; }
-    return false;
-  }
-  if (IGNORE_NAMES.has(name)) { return true; }
-
-  const lower = name.toLowerCase();
-  if (lower.endsWith('.min.js') || lower.endsWith('.min.css')) { return true; }
-
-  const ext = path.extname(name).toLowerCase();
-  if (ext && IGNORE_EXTENSIONS.has(ext)) { return true; }
-  if (name.endsWith('.lock')) { return true; }
-  if (lower.endsWith('-bundle.txt')) { return true; }   // our own "Save Bundle as .txt" output
-  return false;
-}
-
-// Open Tabs / Git Changes hand us file paths directly, so the directory walk
-// that normally prunes node_modules/, dist/, .git/ etc. never runs for them.
-// Re-check every ancestor directory so those modes obey the same rules.
-export function isUnderIgnoredDir(rel: string, gitignore: CompiledRule[]): boolean {
-  const parts = rel.split('/');
-  let prefix = '';
-  for (let i = 0; i < parts.length - 1; i++) {
-    prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
-    if (shouldIgnore(parts[i], true, gitignore, prefix)) { return true; }
-  }
-  return false;
-}
-
 
 // ── File tree ─────────────────────────────────────────────────────────────────
 
@@ -513,6 +322,9 @@ export interface BundleResult {
   trimmedFrom?:  number;
   /** Files selected before Fit to AI Window dropped the least relevant ones. */
   fitFrom?:      number;
+  /** Ignore rules that could not be applied (unreadable or oversized ignore
+   *  file). Never empty-but-present: undefined when everything was honoured. */
+  ignoreWarnings?: string[];
 }
 
 // Vendors quote ~4 chars/token for English prose; measured code runs closer to
@@ -532,18 +344,25 @@ export interface FileNode {
   isDir:     boolean;
   tokenEst:  number;       // 0 for dirs; Math.ceil(size/4) for files
   children:  FileNode[];   // populated for dirs; empty for files
+  /** Root node only: ignore rules that could not be applied (see BundleResult). */
+  ignoreWarnings?: string[];
 }
 
 export async function scanProjectTree(rootUri: vscode.Uri): Promise<FileNode> {
-  const gitignore = await loadGitignorePatterns(rootUri);
+  const ignore = await IgnoreIndex.load(rootUri);
 
-  async function scanDir(uri: vscode.Uri, relBase: string): Promise<FileNode> {
+  // `segs` = this folder's path segments below the root; `parent` = the ignore
+  // rules inherited from the folders above it.
+  async function scanDir(uri: vscode.Uri, relBase: string, segs: string[], parent: IgnoreFrame | null): Promise<FileNode> {
     const name = path.basename(uri.fsPath);
     const node: FileNode = { name, path: relBase, isDir: true, tokenEst: 0, children: [] };
 
     let entries: [string, vscode.FileType][] = [];
     try { entries = await vscode.workspace.fs.readDirectory(uri); }
     catch { return node; }
+
+    // This folder's own .gitignore / .sendtoaiignore, scoped to it as git does
+    const frame = await ignore.enter(uri, relBase, segs.length, entries, parent);
 
     // Dirs first, then files, both alphabetically
     entries.sort(([aN, aT], [bN, bT]) => {
@@ -558,12 +377,12 @@ export async function scanProjectTree(rootUri: vscode.Uri): Promise<FileNode> {
       // cycle (loop -> .) recurses until the OS path-length limit.
       if ((childType & vscode.FileType.SymbolicLink) !== 0) { continue; }
       const isDir = (childType & vscode.FileType.Directory) !== 0;
+      if (ignore.excludes(frame, segs, childName, isDir)) { continue; }
       const childRel = relBase ? `${relBase}/${childName}` : childName;
-      if (shouldIgnore(childName, isDir, gitignore, childRel)) { continue; }
       const childUri = vscode.Uri.joinPath(uri, childName);
 
       if (isDir) {
-        const child = await scanDir(childUri, childRel);
+        const child = await scanDir(childUri, childRel, [...segs, ignore.seg(childName)], frame);
         node.children.push(child);
         node.tokenEst += child.tokenEst;
       } else {
@@ -577,8 +396,9 @@ export async function scanProjectTree(rootUri: vscode.Uri): Promise<FileNode> {
     return node;
   }
 
-  const root = await scanDir(rootUri, '');
+  const root = await scanDir(rootUri, '', [], ignore.baseFrame);
   root.path = '';   // root path is always ''
+  if (ignore.warnings.length) { root.ignoreWarnings = [...ignore.warnings]; }
   return root;
 }
 
@@ -674,7 +494,7 @@ export async function buildBundle(
   const DIV = '='.repeat(64);
 
   progress.report({ message: 'Reading ignore files…' });
-  const gitignore = await loadGitignorePatterns(rootUri);
+  const ignore = await IgnoreIndex.load(rootUri);
 
   // ── Phase 1: collect files ──────────────────────────────────────────────────
   progress.report({ message: 'Scanning files…', increment: 5 });
@@ -683,9 +503,10 @@ export async function buildBundle(
 
   if (mode === 'tabs') {
     for (const uri of collectOpenTabs(rootPath)) {
-      const rel  = path.relative(rootPath, uri.fsPath).replace(/\\/g, '/');
-      const name = path.basename(uri.fsPath);
-      if (isUnderIgnoredDir(rel, gitignore) || shouldIgnore(name, false, gitignore, rel)) { ignoredCount++; } else { included.push(uri); }
+      // No directory walk here, so every folder on the way to the file is
+      // checked: built-in secrets, nested ignore files, symlinks.
+      const rel = path.relative(rootPath, uri.fsPath).replace(/\\/g, '/');
+      if (await ignore.classify(rel) !== 'ok') { ignoredCount++; } else { included.push(uri); }
     }
   } else if (mode === 'git') {
     const changed = await collectGitChanges(rootPath);
@@ -693,32 +514,33 @@ export async function buildBundle(
       throw new Error('No changed files in this folder. Git Changes mode bundles modified, staged and new files. Edit something first, then try again.');
     }
     for (const uri of changed) {
-      const rel  = path.relative(rootPath, uri.fsPath).replace(/\\/g, '/');
-      const name = path.basename(uri.fsPath);
-      if (isUnderIgnoredDir(rel, gitignore) || shouldIgnore(name, false, gitignore, rel)) { ignoredCount++; } else { included.push(uri); }
+      // No directory walk here, so every folder on the way to the file is
+      // checked: built-in secrets, nested ignore files, symlinks.
+      const rel = path.relative(rootPath, uri.fsPath).replace(/\\/g, '/');
+      if (await ignore.classify(rel) !== 'ok') { ignoredCount++; } else { included.push(uri); }
     }
   } else {
     // Full project scan
-    async function scan(uri: vscode.Uri, relBase = ''): Promise<void> {
+    async function scan(uri: vscode.Uri, relBase: string, segs: string[], parent: IgnoreFrame | null): Promise<void> {
       if (token.isCancellationRequested) { return; }
       let entries: [string, vscode.FileType][];
       try { entries = await vscode.workspace.fs.readDirectory(uri); }
       catch { return; }
+      const frame = await ignore.enter(uri, relBase, segs.length, entries, parent);
 
       for (const [name, type] of entries) {
         if ((type & vscode.FileType.SymbolicLink) !== 0) { ignoredCount++; continue; }
         const isDir = (type & vscode.FileType.Directory) !== 0;
-        const relPath = relBase ? `${relBase}/${name}` : name;
-        const child = vscode.Uri.joinPath(uri, name);
-        if (shouldIgnore(name, isDir, gitignore, relPath)) {
+        if (ignore.excludes(frame, segs, name, isDir)) {
           ignoredCount++;
           continue;
         }
-        if (isDir) { await scan(child, relPath); }
+        const child = vscode.Uri.joinPath(uri, name);
+        if (isDir) { await scan(child, relBase ? `${relBase}/${name}` : name, [...segs, ignore.seg(name)], frame); }
         else { included.push(child); }
       }
     }
-    await scan(rootUri);
+    await scan(rootUri, '', [], ignore.baseFrame);
 
     // Filter to user-selected files when visual picker is active
     if (selectedPaths !== undefined) {
@@ -788,6 +610,9 @@ export async function buildBundle(
           return { rel, content: `[Binary file — ${bytes.length.toLocaleString()} bytes — skipped]` };
         }
         text = decoded;
+      }
+      if (holdsCredentials(path.basename(uri.fsPath), text)) {
+        return { rel, content: '[Skipped — this file defines password, token or key entries. Move them out of the project (e.g. ~/.gradle/gradle.properties) to bundle it]' };
       }
       if (format === 'compact' || format === 'minimal') {
         text = compactSource(text, path.extname(uri.fsPath).toLowerCase());
@@ -1037,5 +862,8 @@ export async function buildBundle(
     `${tokenEstimate.toLocaleString()} (~${cost.haiku} Haiku · ${cost.sonnet} Sonnet · ${cost.opus} Opus)`
   );
 
-  return { bundle, fileCount: included.length, ignoredCount, tokenEstimate, folderName, fileTypes, trimmedFrom, fitFrom };
+  return {
+    bundle, fileCount: included.length, ignoredCount, tokenEstimate, folderName, fileTypes, trimmedFrom, fitFrom,
+    ignoreWarnings: ignore.warnings.length ? [...ignore.warnings] : undefined,
+  };
 }
