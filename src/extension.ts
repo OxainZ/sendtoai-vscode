@@ -5,7 +5,8 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 import { SendToAIPanel, PanelRequest } from './panel';
 import { buildBundle, scanProjectTree } from './bundler';
-import { parseReply, applySearchReplace, groupReplyEdits, looksPartial } from './reply';
+import { parseReply, applySearchReplace, groupReplyEdits, looksPartial, withFinalNewline } from './reply';
+import { resolveWriteTarget } from './applyTarget';
 import { estimateTokens } from './bundler';
 import type { DemoAction } from './panel';
 import { estimateCost } from './costEstimator';
@@ -36,6 +37,7 @@ const MAX_RESPONSE_BYTES  = 256 * 1024;
 // pre-ticked in the Apply AI Reply picker.
 const SENSITIVE_WRITE_RE = /(^|\/)(package\.json|\.npmrc|\.yarnrc(?:\.yml)?|Makefile|Dockerfile|pyproject\.toml|setup\.py|\.gitignore|\.sendtoaiignore|\.pre-commit-config\.yaml|\.envrc|\.env(?:\.[^/]*)?|credentials\.json|secrets?\.ya?ml)$|(^|\/)(\.husky|\.github|\.vscode|\.git|\.devcontainer|\.ssh|\.aws)\/|\.(sh|ps1|bat|cmd|csproj|pem|key)$/i;
 const MAX_REPLY_CHARS = 4_000_000;   // a chat reply is never this long; a hostile clipboard might be
+const MAX_DIFF_PREVIEWS = 8;         // diff editors opened by "Preview diffs first"
 
 const LICENSE_RE = /^[A-Z0-9]{8}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{12}$/i;
 
@@ -366,6 +368,123 @@ export function activationKeyFromUri(uri: { path: string; query: string }): stri
 
 // Reply parsing lives in src/reply.ts (pure, unit-tested). Re-exported for tests.
 export { extractPathToken, parseFileBlocks } from './reply';
+
+// ── Apply AI Reply: from clipboard text to the list the user ticks ───────────
+interface ReplyPlanItem extends vscode.QuickPickItem { p: string; c: string }
+interface ReplyPlan {
+  /** file edits found in the text */
+  edits: number;
+  /** distinct in-workspace files they name */
+  grouped: number;
+  items: ReplyPlanItem[];
+  /** paths dropped because a symlink would take the write out of the workspace */
+  outside: string[];
+}
+
+/**
+ * Parse an AI reply and decide, per file, what would be written and whether it
+ * is safe to pre-tick. Writes nothing. A file is left unticked whenever
+ * applying it blindly could lose work or run code: sensitive files, symlinks,
+ * snippets that would replace a whole file, a path read out of a sentence,
+ * unsaved edits, failed SEARCH blocks, a reply that was cut off.
+ */
+async function planReply(root: vscode.Uri, text: string): Promise<ReplyPlan> {
+  const folderName = path.basename(root.fsPath);
+  // What is on disk settles two things the text alone cannot: whether a name
+  // with a space is one path, and whether "<folder>/x" repeats the project
+  // name or names a real sub-folder.
+  let top: [string, vscode.FileType][] = [];
+  try { top = await vscode.workspace.fs.readDirectory(root); } catch { /* unreadable root: fall back to the text */ }
+  // Linux file systems tell Utils.ts from utils.ts; merging them wrote one file's content into the other.
+  const caseSensitive = process.platform === 'linux';
+  const same = (a: string, b: string) => (caseSensitive ? a === b : a.toLowerCase() === b.toLowerCase());
+  const replyEdits = parseReply(text, { topLevelNames: new Set([folderName, ...top.map(([name]) => name)]) });
+  // Group by path (pure, tested): absolute/machine paths relativised or
+  // dropped, nothing may escape the workspace, full file + later
+  // SEARCH/REPLACE compose.
+  const byPath = groupReplyEdits(replyEdits, folderName, {
+    caseSensitive,
+    hasSameNameDir: top.some(([name, type]) => same(name, folderName) && (type & vscode.FileType.Directory) !== 0),
+  });
+  const rootFs = root.fsPath.replace(/[\\/]+$/, '');
+  const outside: string[] = [];
+  const candidates = await Promise.all([...byPath.entries()].map(async ([p, entry]) => {
+    const uri = vscode.Uri.joinPath(root, p);
+    // Belt and braces: the resolved path must still live under the workspace
+    const rel = path.relative(rootFs, uri.fsPath);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) { return null; }
+    const notes: string[] = [];
+    let sensitive = SENSITIVE_WRITE_RE.test(p);
+    let linked = false;
+    if (root.scheme === 'file') {
+      // …and on disk too: VS Code follows symlinks when it saves.
+      const target = await resolveWriteTarget(rootFs, p);
+      if (!target.ok) { outside.push(p); return null; }
+      if (target.viaSymlink) {
+        linked = true;
+        sensitive = sensitive || SENSITIVE_WRITE_RE.test(target.realRel);
+        notes.push(`⚠ symbolic link, really writes ${target.realRel}`);
+      }
+    }
+    if (sensitive) { notes.push('⚠ review before applying'); }
+
+    // The text VS Code itself shows for the file: decoded with the right
+    // encoding, without the byte-order mark, unsaved edits included. Reading
+    // the bytes as UTF-8 kept the BOM in the text, and SEARCH/REPLACE then
+    // wrote it back as a second BOM.
+    let exists = false;
+    let current = '';
+    let dirty = false;
+    let stat: vscode.FileStat | undefined;
+    try { stat = await vscode.workspace.fs.stat(uri); } catch { /* a new file */ }
+    if (stat) {
+      if ((stat.type & vscode.FileType.Directory) !== 0) { return null; }
+      try {
+        const doc = await vscode.workspace.openTextDocument(uri);
+        current = doc.getText();
+        dirty = doc.isDirty;
+        exists = true;
+      } catch { return null; }   // binary or too large for an editor: not something a reply can rewrite
+    }
+
+    let content: string;
+    let desc: string;
+    let ok = !sensitive && !linked;
+    if (entry.full !== undefined) {
+      content = entry.full;
+      desc = `${content.split('\n').length} lines · ${exists ? 'replace whole file' : 'new file'}`;
+      if (entry.truncated) { notes.push('⚠ reply looks cut off before the closing fence'); ok = false; }
+      // A snippet the AI meant as "change this part" must never be
+      // pre-ticked as a whole-file replacement.
+      const partial = looksPartial(content, exists ? current : undefined);
+      if (partial) { notes.push('⚠ ' + partial); ok = false; }
+      if (entry.guessed) { notes.push('⚠ file name read from a sentence, so this may be a snippet, not the whole file'); ok = false; }
+      if (dirty) { notes.push('⚠ would overwrite your unsaved edits'); ok = false; }
+      if (entry.sr.length) {
+        const r = applySearchReplace(content, entry.sr);
+        content = r.content;
+        desc += ` + ${r.applied} replacement(s)`;
+        if (r.failed.length) { notes.push(`⚠ ${r.failed.length} replacement(s) not found`); ok = false; }
+      }
+    } else {
+      if (!exists) { return { label: p, description: 'SEARCH/REPLACE for a file that does not exist · skipped', picked: false, p, c: '', skip: true }; }
+      const r = applySearchReplace(current, entry.sr);
+      content = r.content;
+      desc = `${r.applied} replacement(s)`;
+      if (r.failed.length) { notes.push(`⚠ ${r.failed.length} of ${entry.sr.length} not found: ${r.failed[0]}`); ok = false; }
+      if (r.applied === 0) { ok = false; }
+      if (dirty) { notes.push('has unsaved edits, which are kept and saved too'); }
+    }
+    // A fenced block never ends with a line break; the file it replaces does.
+    content = withFinalNewline(content, exists ? current : undefined);
+    return { label: p, description: desc + (notes.length ? ' · ' + notes.join(' · ') : ''), picked: ok, p, c: content, skip: false };
+  }));
+  const items = candidates
+    .filter((it): it is NonNullable<typeof it> => it !== null && !it.skip)
+    .map(({ skip: _skip, ...it }) => it);
+  return { edits: replyEdits.length, grouped: byPath.size, items, outside };
+}
+
 
 // ── Extension entry point ─────────────────────────────────────────────────────
 
@@ -753,64 +872,20 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
       previewStore.clear();
-      const replyEdits = parseReply(clip);
-      if (replyEdits.length === 0) {
+      const plan = await planReply(root, clip);
+      if (plan.edits === 0) {
         vscode.window.showWarningMessage(
           'SendToAI: No file edits found on the clipboard. Copy the AI\'s FULL reply — not just the chat\'s "copy code" button — so the file paths and ``` fences (or SEARCH/REPLACE blocks) are included, then run this again.');
         return;
       }
-      // Group by path (pure, tested): absolute/machine paths relativised or
-      // dropped, nothing may escape the workspace, full file + later
-      // SEARCH/REPLACE compose.
-      const byPath = groupReplyEdits(replyEdits, path.basename(root.fsPath));
-      if (byPath.size === 0) {
+      if (plan.grouped === 0) {
         vscode.window.showWarningMessage('SendToAI: All file paths in the reply point outside the workspace — nothing to apply.');
         return;
       }
-      const rootFs = root.fsPath.replace(/[\\/]+$/, '');
-      const candidates = await Promise.all([...byPath.entries()].map(async ([p, entry]) => {
-        const uri = vscode.Uri.joinPath(root, p);
-        // Belt and braces: the resolved path must still live under the workspace
-        const rel = path.relative(rootFs, uri.fsPath);
-        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) { return null; }
-        let exists = true;
-        let current = '';
-        // The editor buffer (unsaved edits included) is the truth, not the disk
-        const open = vscode.workspace.textDocuments.find(d => d.uri.fsPath === uri.fsPath);
-        if (open) { current = open.getText(); }
-        else { try { current = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8'); } catch { exists = false; } }
-        const sensitive = SENSITIVE_WRITE_RE.test(p);
-        const notes: string[] = [];
-        if (sensitive) { notes.push('⚠ review before applying'); }
-        if (open?.isDirty) { notes.push('has unsaved edits'); }
-        let content: string;
-        let desc: string;
-        let ok = !sensitive;
-        if (entry.full !== undefined) {
-          content = entry.full;
-          desc = `${content.split('\n').length} lines · ${exists ? 'replace whole file' : 'new file'}`;
-          if (entry.truncated) { notes.push('⚠ reply looks cut off before the closing fence'); ok = false; }
-          // A snippet the AI meant as "change this part" must never be
-          // pre-ticked as a whole-file replacement.
-          const partial = looksPartial(content, exists ? current : undefined);
-          if (partial) { notes.push('⚠ ' + partial); ok = false; }
-          if (entry.sr.length) {
-            const r = applySearchReplace(content, entry.sr);
-            content = r.content;
-            desc += ` + ${r.applied} replacement(s)`;
-            if (r.failed.length) { notes.push(`⚠ ${r.failed.length} replacement(s) not found`); ok = false; }
-          }
-        } else {
-          if (!exists) { return { label: p, description: 'SEARCH/REPLACE for a file that does not exist · skipped', picked: false, p, c: '', skip: true }; }
-          const r = applySearchReplace(current, entry.sr);
-          content = r.content;
-          desc = `${r.applied} replacement(s)`;
-          if (r.failed.length) { notes.push(`⚠ ${r.failed.length} of ${entry.sr.length} not found: ${r.failed[0]}`); ok = false; }
-          if (r.applied === 0) { ok = false; }
-        }
-        return { label: p, description: desc + (notes.length ? ' · ' + notes.join(' · ') : ''), picked: ok, p, c: content, skip: false };
-      }));
-      const items = candidates.filter((it): it is NonNullable<typeof it> => it !== null && !it.skip);
+      if (plan.outside.length) {
+        vscode.window.showWarningMessage(`SendToAI: Skipped ${plan.outside.length} file(s) that a symbolic link would write outside the workspace: ${plan.outside.slice(0, 5).join(', ')}${plan.outside.length > 5 ? ', …' : ''}`);
+      }
+      const items = plan.items;
       if (items.length === 0) {
         vscode.window.showWarningMessage('SendToAI: Nothing applicable in the reply (paths outside the workspace, or SEARCH blocks for files that do not exist).');
         return;
@@ -828,7 +903,8 @@ export function activate(context: vscode.ExtensionContext) {
         { title: 'SendToAI: write the edits?' });
       if (!choice || choice === 'Cancel') { return; }
       if (choice === 'Preview diffs first') {
-        for (const it of picked.slice(0, 8)) {
+        const shown = picked.slice(0, MAX_DIFF_PREVIEWS);
+        for (const it of shown) {
           const target = vscode.Uri.joinPath(root, it.p);
           let exists = true;
           try { await vscode.workspace.fs.stat(target); } catch { exists = false; }
@@ -839,7 +915,11 @@ export function activate(context: vscode.ExtensionContext) {
           if (!exists) { previewStore.set(left.toString(), ''); }
           await vscode.commands.executeCommand('vscode.diff', left, previewUri, `${it.p} ← AI reply`, { preview: false });
         }
-        const go = await vscode.window.showQuickPick([`Apply ${picked.length} file(s)`, 'Cancel'], { title: 'SendToAI: previews are open — write the edits?' });
+        // Never let "previews are open" suggest that every file was shown.
+        const title = picked.length > shown.length
+          ? `SendToAI: diffs are open for the first ${shown.length} of ${picked.length} files — write all ${picked.length}?`
+          : 'SendToAI: previews are open — write the edits?';
+        const go = await vscode.window.showQuickPick([`Apply ${picked.length} file(s)`, 'Cancel'], { title });
         if (!go || go === 'Cancel') { return; }
       }
       const edit = new vscode.WorkspaceEdit();
@@ -1116,6 +1196,13 @@ export function activate(context: vscode.ExtensionContext) {
       panelDemo: (a: DemoAction) => panel.demo(a),
       inbound: () => panel.inbound,
       isPro: () => cachedProStatus,
+      // What Apply AI Reply would offer for this reply text, without writing anything.
+      planReply: async (text: string) => {
+        const r = resolveRoot();
+        if (!r) { throw new Error('no workspace folder'); }
+        const plan = await planReply(r, text);
+        return { ...plan, items: plan.items.map(({ label, description, picked }) => ({ label, description, picked })) };
+      },
     },
   };
 }
