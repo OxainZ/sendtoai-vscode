@@ -1,0 +1,2 @@
+# nested ignore file: applies to packages/api only
+local-secrets.ts

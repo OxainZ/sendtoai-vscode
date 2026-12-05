@@ -42,6 +42,25 @@ exports.run = async function run() {
   assert.ok(clip.includes('big.csv') && clip.includes('exceeds the 1 MB'), 'oversized files are listed with a skip placeholder');
   assert.ok(!clip.includes('x'.repeat(5000)), 'oversized file content must not be inlined');
 
+  // 2b. Secrets: a file named only in a NESTED .gitignore, and a *.env file,
+  //     are neither offered in the tree nor present in the bundle.
+  assert.ok(paths.includes('packages/api/index.ts'), `packages/api/index.ts missing from ${paths}`);
+  assert.ok(!paths.includes('packages/api/local-secrets.ts'), 'a nested .gitignore must apply to its folder');
+  assert.ok(!paths.includes('prod.env'), '*.env files must be ignored');
+  assert.ok(clip.includes('packages/api/index.ts') && clip.includes('apiVersion'), 'the nested folder itself is bundled');
+  assert.ok(!clip.includes('FILE: packages/api/local-secrets.ts'), 'nested-ignored file must not be a bundle entry');
+  assert.ok(!clip.includes('prod.env'), 'prod.env must not be listed in the bundle');
+  assert.ok(!clip.includes('FAKE_SECRET_DO_NOT_USE'), 'bundle must not contain nested-ignored or *.env contents');
+
+  // 2c. "Copy File for AI" on one file: source is copied, a credentials file is not.
+  const root = vscode.workspace.workspaceFolders[0].uri;
+  await vscode.commands.executeCommand('sendtoai.sendToAI', vscode.Uri.joinPath(root, 'src', 'math.ts'));
+  assert.ok((await vscode.env.clipboard.readText()).includes('export function add'), 'single-file copy must work');
+  await vscode.commands.executeCommand('sendtoai.sendToAI', vscode.Uri.joinPath(root, 'prod.env'));
+  const afterSecret = await vscode.env.clipboard.readText();
+  assert.ok(!afterSecret.includes('FAKE_SECRET_DO_NOT_USE'), 'single-file copy must refuse a credentials file');
+  assert.ok(afterSecret.includes('export function add'), 'a refused copy leaves the clipboard alone');
+
   // 3. The webview must really execute its script: opening the view has to
   //    produce a requestScan message from the page. (3.11.1–3.13.0 shipped a
   //    panel whose script did not parse; this is the check that catches it.)
