@@ -26,6 +26,7 @@ const CACHE_TTL_MS        = 24 * 60 * 60 * 1000;
 // payment provider that can be shut down (Lemon Squeezy stops on 2027-03-31),
 // and a buyer must never lose a lifetime purchase because of that.
 const SECRETS_KEY         = 'sendtoai.activation';
+const CLAIM_KEY           = 'sendtoai.activationClaim'; // who is activating right now (SecretStorage, shared by every window)
 const CACHE_SECRET_KEY    = 'sendtoai.cacheSecret';   // HMAC key for the validity cache (SecretStorage)
 const INSTANCE_UUID_KEY   = 'sendtoai.instanceUuid';  // stable per-install id (globalState, not synced)
 const LICENSE_LOG_KEY     = 'sendtoai.licenseLog';
@@ -109,6 +110,26 @@ const keyTail = (key: string) => key ? `…${key.slice(-4)}` : '(none)';
 interface StoredActivation {
   instanceId: string;
   activatedAt: number;
+  /** The key this instance belongs to. Absent in activations stored by 3.18.0 and older. */
+  key?: string;
+}
+
+function parseActivation(raw: string | undefined): StoredActivation | undefined {
+  if (!raw) { return undefined; }
+  try {
+    const a = JSON.parse(raw);
+    if (!a || typeof a.instanceId !== 'string' || !a.instanceId) { return undefined; }
+    return {
+      instanceId: a.instanceId,
+      activatedAt: typeof a.activatedAt === 'number' ? a.activatedAt : 0,
+      key: typeof a.key === 'string' && LICENSE_RE.test(a.key) ? normalizeKey(a.key) : undefined,
+    };
+  } catch { return undefined; }
+}
+
+/** The activation this machine remembers. Throws when the keychain is unavailable. */
+async function readActivation(context: vscode.ExtensionContext): Promise<StoredActivation | undefined> {
+  return parseActivation(await context.secrets.get(SECRETS_KEY));
 }
 
 // ── HTTP helper ───────────────────────────────────────────────────────────────
@@ -125,17 +146,38 @@ const CHECKOUT_URL = 'https://buy.stripe.com/fZu6oI9CBdUI5Ja0hAbV600';
 
 type LicenseFlag = 'valid' | 'activated' | 'deactivated';
 
+// A request that failed before it could leave this machine (no DNS, no route,
+// connection refused) cannot have taken an activation slot. Anything else (a
+// timeout, a reset, a 5xx, a body that is not a verdict) may have.
+const NEVER_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EADDRNOTAVAIL']);
+const neverSent = (e: unknown): boolean =>
+  typeof e === 'object' && e !== null && NEVER_SENT.has(String((e as { code?: unknown }).code));
+
+class NoVerdictError extends Error {
+  constructor(message: string, readonly maybeReached: boolean) { super(message); }
+}
+
 async function lsPost(path: string, body: object, flag: LicenseFlag): Promise<any> {
+  let maybeReached = false;
   try {
     const json = await postJson(LICENSE_HOST, path, body, 6000);
     if (hasVerdict(json, flag)) { return json; }
-  } catch { /* no answer from our service: try the legacy host */ }
+    maybeReached = true;
+  } catch (e) {
+    /* no answer from our service: try the legacy host */
+    maybeReached = !neverSent(e);
+  }
   // The legacy host may only say YES. It does not know keys issued after the
   // move, so its "not found" must never switch Pro off; anything but a yes is
   // reported as "no verdict", which keeps whatever this machine last verified.
-  const legacy = await postJson(LEGACY_LICENSE_HOST, path, body, 8000);
+  let legacy: any;
+  try {
+    legacy = await postJson(LEGACY_LICENSE_HOST, path, body, 8000);
+  } catch (e) {
+    throw new NoVerdictError(e instanceof Error ? e.message : String(e), maybeReached || !neverSent(e));
+  }
   if (hasVerdict(legacy, flag) && legacy[flag] === true) { return legacy; }
-  throw new Error('No verdict from the license service');
+  throw new NoVerdictError('No verdict from the license service', maybeReached || !hasVerdict(legacy, flag));
 }
 
 function postJson(hostname: string, path: string, body: object, timeoutMs: number): Promise<any> {
@@ -186,59 +228,331 @@ export function hasVerdict(json: unknown, field: 'valid' | 'activated' | 'deacti
 }
 
 type ActivateResult =
-  | { ok: true;  instanceId: string }
+  | { ok: true;  instanceId: string; fresh: boolean }   // fresh: this call took a new slot
   | { ok: false; limitReached: boolean };
 
-async function activateLicense(key: string, context: vscode.ExtensionContext): Promise<ActivateResult | null> {
+interface ActivateOptions {
+  /** A person asked for this (Enter License Key, an activation link). */
+  user: boolean;
+  /** An instance id the server no longer knows: replace it, never adopt it. */
+  stale?: string;
+  /** The key a stored activation without a `key` field is taken to belong to. */
+  storedKey?: string;
+}
+
+// ── One activation slot per machine ───────────────────────────────────────────
+// Every activate call takes a NEW slot on the server, and a slot whose
+// instance id no window remembers can never be freed by the customer. So:
+//
+//  1. In this window there is one activation in flight at a time; a second
+//     caller for the same key gets the first caller's result (ensureActivated).
+//  2. Other windows are separate processes that share only SecretStorage and
+//     see each other's writes a moment late (VS Code flushes a write after
+//     100 ms and announces it to the other windows 100 ms after that). Before
+//     activating, a window writes a claim there, waits CLAIM_SETTLE_MS and
+//     activates only if the claim it reads back is still its own; the others
+//     wait for the result and use the activation the winner stored. This
+//     holds as long as a write is seen within half the settle time.
+//  3. Should two windows activate all the same (the claim was not seen in
+//     time), the one whose instance is not the remembered one releases it
+//     (reconcileDuplicate), right after activating and again a few times later.
+//  4. An attempt that may have reached the server without an answer coming
+//     back (a timeout, a reset, a 5xx) may have taken a slot whose id nobody
+//     learned. It leaves a 'failed' marker: windows that were already open do
+//     not try again on their own for RETRY_COOLDOWN_MS. One user action (the
+//     command, a link, opening VS Code), at most one activate call.
+const AUTO_JITTER_MS      = 1500;     // automatic activations start at a random moment in this span
+const CLAIM_SETTLE_MS     = 1000;     // a claim must stand this long before its owner activates
+const CLAIM_POLL_MS       = 300;
+const CLAIM_TTL_MS        = 30_000;   // settle + both license hosts (6 s + 8 s) + margin; a crashed window blocks no longer
+const RETRY_COOLDOWN_MS   = 60_000;
+const DUPLICATE_CHECKS_MS = [2_000, 5_000, 10_000, 20_000, 40_000, 60_000];   // after a new activation: is it still the remembered one?
+const WINDOW_ID           = crypto.randomUUID();   // this extension host
+const WINDOW_STARTED_AT   = Date.now();
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+interface ActivationMarker {
+  owner: string;                           // WINDOW_ID of the writer
+  at: number;
+  phase: 'claim' | 'active' | 'failed';    // settling | calling the server | last attempt gave no activation
+  k: string;                               // digest of the key, never the key
+}
+const keyDigest = (key: string) =>
+  crypto.createHash('sha256').update(normalizeKey(key)).digest('hex').slice(0, 16);
+
+async function readMarker(context: vscode.ExtensionContext): Promise<ActivationMarker | undefined> {
   try {
-    const instanceName = getInstanceName(context);
-    const json = await lsPost('/v1/licenses/activate', { license_key: key, instance_name: instanceName }, 'activated');
-    if (!hasVerdict(json, 'activated')) {
-      void logLicense(context, 'activate.no-verdict', 'license server answered without a verdict');
-      return null; // same as a network error
+    const m = JSON.parse((await context.secrets.get(CLAIM_KEY)) ?? 'null');
+    return m && typeof m.owner === 'string' && typeof m.at === 'number' && typeof m.k === 'string' &&
+      (m.phase === 'claim' || m.phase === 'active' || m.phase === 'failed') ? m : undefined;
+  } catch { return undefined; }
+}
+function writeMarker(context: vscode.ExtensionContext, phase: ActivationMarker['phase'], key: string): Thenable<void> {
+  const marker: ActivationMarker = { owner: WINDOW_ID, at: Date.now(), phase, k: keyDigest(key) };
+  return context.secrets.store(CLAIM_KEY, JSON.stringify(marker));
+}
+/** Give the claim back: remove it, or leave the 'failed' marker that stops automatic retries. */
+async function endAttempt(context: vscode.ExtensionContext, key: string, failed: boolean): Promise<void> {
+  try {
+    if (failed) { await writeMarker(context, 'failed', key); return; }
+    if ((await readMarker(context))?.owner === WINDOW_ID) { await context.secrets.delete(CLAIM_KEY); }
+  } catch { /* keychain unavailable: there was no claim to give back */ }
+}
+
+const isInstanceError = (json: any): boolean =>
+  typeof json?.error === 'string' && json.error.toLowerCase().includes('instance');
+
+let activationFlight: { key: string; opts: ActivateOptions; promise: Promise<ActivateResult | null> } | undefined;
+
+/**
+ * The only way to an activate call. Resolves to the activation this machine
+ * now remembers for `key`: a new one (fresh) or one another window stored in
+ * the meantime (not fresh: the caller validates it). null = no verdict.
+ */
+async function ensureActivated(key: string, context: vscode.ExtensionContext, opts: ActivateOptions): Promise<ActivateResult | null> {
+  const nk = normalizeKey(key);
+  while (activationFlight && activationFlight.key !== nk) {
+    await activationFlight.promise;   // another key is being activated: one at a time
+  }
+  if (activationFlight) {
+    // A person asking while an automatic attempt is on its way makes it theirs.
+    if (opts.user) { activationFlight.opts.user = true; }
+    return activationFlight.promise;
+  }
+  const own: ActivateOptions = { ...opts };
+  const flight = {
+    key: nk,
+    opts: own,
+    promise: runActivation(key, context, own)
+      .catch(async () => { await endAttempt(context, key, false); return null; })
+      .finally(() => { if (activationFlight === flight) { activationFlight = undefined; } }),
+  };
+  activationFlight = flight;
+  return flight.promise;
+}
+
+async function runActivation(key: string, context: vscode.ExtensionContext, opts: ActivateOptions): Promise<ActivateResult | null> {
+  const nk = normalizeKey(key);
+  const adoptable = (a: StoredActivation | undefined): a is StoredActivation => {
+    if (!a || a.instanceId === opts.stale) { return false; }
+    const owner = a.key ?? (opts.storedKey ? normalizeKey(opts.storedKey) : undefined);
+    return !owner || owner === nk;
+  };
+  const adopt = (a: StoredActivation): ActivateResult => {
+    void logLicense(context, 'activate.adopted', `instance ${a.instanceId}, stored by another window`);
+    return { ok: true, instanceId: a.instanceId, fresh: false };
+  };
+
+  // Windows that start together, or all see the same settings change, would
+  // otherwise all reach this point in the same millisecond.
+  if (!opts.user) { await sleep(Math.random() * AUTO_JITTER_MS); }
+
+  const firstSeen = new Map<string, number>();
+  const giveUpAt = Date.now() + 2 * CLAIM_TTL_MS;
+  let previous: StoredActivation | undefined;
+  for (;;) {
+    if (Date.now() > giveUpAt) { return null; }   // other windows kept claiming and never finished: no verdict
+    // Throws when the keychain is unavailable: no verdict, exactly like being offline.
+    const stored = await readActivation(context);
+    if (adoptable(stored)) { return adopt(stored); }
+    previous = stored;
+
+    const marker = await readMarker(context);
+    const now = Date.now();
+    if (marker) {
+      const age = Math.abs(now - marker.at);
+      if (marker.phase === 'failed') {
+        if (!opts.user && marker.k === keyDigest(key) && marker.at > WINDOW_STARTED_AT && age < RETRY_COOLDOWN_MS) {
+          void logLicense(context, 'activate.cooldown', 'an activation attempt just failed; not retrying automatically');
+          return null;
+        }
+      } else if (marker.owner !== WINDOW_ID) {
+        // Another window holds the claim. A claim that is never confirmed
+        // ('claim' that does not turn 'active') is dropped after three settle
+        // times; a crashed owner blocks for CLAIM_TTL_MS at most.
+        const ttl = marker.phase === 'active' ? CLAIM_TTL_MS : 3 * CLAIM_SETTLE_MS;
+        const id = `${marker.owner}:${marker.at}:${marker.phase}`;
+        const seen = firstSeen.get(id) ?? now;
+        firstSeen.set(id, seen);
+        if (age < ttl && now - seen < ttl) {
+          await sleep(CLAIM_POLL_MS * (0.5 + Math.random()));
+          continue;
+        }
+      }
     }
 
-    if (json.activated !== true || !isOurProduct(json.meta?.product_id)) {
-      const limitReached = typeof json.error === 'string' && json.error.toLowerCase().includes('activation limit');
-      void logLicense(context, limitReached ? 'activate.limit' : 'activate.rejected',
-        `key ${keyTail(key)} as ${instanceName}${typeof json.error === 'string' ? ': ' + json.error : ''}`);
-      return { ok: false, limitReached };
+    try { await writeMarker(context, 'claim', key); }
+    catch { break; }   // keychain not writable: activateOnce reports it, as before
+    await sleep(CLAIM_SETTLE_MS);
+    if ((await readMarker(context))?.owner !== WINDOW_ID) {
+      // Another window claimed at the same moment and its claim is the one that stuck.
+      await sleep(CLAIM_POLL_MS * Math.random());
+      continue;
     }
+    // The claim is ours. Look once more: an activation may have landed meanwhile.
+    const latest = await readActivation(context);
+    if (adoptable(latest)) {
+      await endAttempt(context, key, false);
+      return adopt(latest);
+    }
+    previous = latest;
+    try { await writeMarker(context, 'active', key); } catch { /* the claim still stands */ }
+    break;
+  }
+  return activateOnce(key, context, previous, opts);
+}
 
-    const activation: StoredActivation = { instanceId: json.instance.id, activatedAt: Date.now() };
+/** One activate call, made by the window that holds the claim. */
+async function activateOnce(
+  key: string,
+  context: vscode.ExtensionContext,
+  previous: StoredActivation | undefined,
+  opts: ActivateOptions,
+): Promise<ActivateResult | null> {
+  const nk = normalizeKey(key);
+  // The same name on every attempt (see getInstanceName), so a license service
+  // that de-duplicates by name hands a retry the instance it already created.
+  const instanceName = getInstanceName(context);
+  let json: any;
+  try {
+    json = await lsPost('/v1/licenses/activate', { license_key: key, instance_name: instanceName }, 'activated');
+  } catch (e) {
+    void logLicense(context, 'activate.offline', e instanceof Error ? e.message : String(e));
+    // The server may have taken a slot without us learning its id.
+    await endAttempt(context, key, !(e instanceof NoVerdictError) || e.maybeReached);
+    return null; // network error
+  }
+  if (!hasVerdict(json, 'activated')) {
+    void logLicense(context, 'activate.no-verdict', 'license server answered without a verdict');
+    await endAttempt(context, key, true);
+    return null; // same as a network error
+  }
+
+  if (json.activated !== true || !isOurProduct(json.meta?.product_id)) {
+    const limitReached = typeof json.error === 'string' && json.error.toLowerCase().includes('activation limit');
+    void logLicense(context, limitReached ? 'activate.limit' : 'activate.rejected',
+      `key ${keyTail(key)} as ${instanceName}${typeof json.error === 'string' ? ': ' + json.error : ''}`);
+    await endAttempt(context, key, false);   // a clear "no" took no slot: nothing to protect by pausing
+    return { ok: false, limitReached };
+  }
+
+  const own: OwnInstance = { key, id: json.instance.id, at: Date.now(), released: false };
+  // While the request was in the air another window may have stored an
+  // activation of this key (its claim and ours did not see each other).
+  // Then the stored one stays and ours is released.
+  let current: StoredActivation | undefined;
+  try { current = await readActivation(context); } catch { current = undefined; }
+  const duplicate = !!current && current.instanceId !== own.id && current.instanceId !== previous?.instanceId &&
+    current.instanceId !== opts.stale && (!current.key || current.key === nk);
+
+  if (!duplicate) {
+    const activation: StoredActivation = { instanceId: own.id, activatedAt: own.at, key: nk };
     try {
       await context.secrets.store(SECRETS_KEY, JSON.stringify(activation));
     } catch {
       // Keychain unavailable: release the slot we just took, or every retry
       // would burn another one without anything to show for it.
-      try { await lsPost('/v1/licenses/deactivate', { license_key: key, instance_id: json.instance.id }, 'deactivated'); } catch { /* best effort */ }
+      try { await lsPost('/v1/licenses/deactivate', { license_key: key, instance_id: own.id }, 'deactivated'); } catch { /* best effort */ }
       void logLicense(context, 'activate.keychain-unavailable', 'activation released; VS Code secret storage is not working on this machine');
       vscode.window.showErrorMessage('SendToAI: VS Code could not store the activation (secret storage unavailable). Pro stays off on this machine until it works.');
+      await endAttempt(context, key, false);
       return { ok: false, limitReached: false };
     }
-    void logLicense(context, 'activate.ok', `key ${keyTail(key)} as ${instanceName}, instance ${json.instance.id}`);
-    return { ok: true, instanceId: json.instance.id };
-  } catch (e) {
-    void logLicense(context, 'activate.offline', e instanceof Error ? e.message : String(e));
-    return null; // network error
+  }
+  await endAttempt(context, key, false);
+  void logLicense(context, 'activate.ok', `key ${keyTail(key)} as ${instanceName}, instance ${own.id}`);
+
+  if (duplicate) {
+    void logLicense(context, 'activate.duplicate', `instance ${current?.instanceId} was stored meanwhile; releasing ${own.id}`);
+    if (!(await reconcileDuplicate(own, context))) { watchDuplicate(own, context); }
+    return { ok: true, instanceId: own.id, fresh: true };
+  }
+
+  // A different key was active here until now: free its slot. Only now, after
+  // the new activation succeeded, or a failed attempt would orphan it.
+  const previousKey = previous ? (previous.key ?? (opts.storedKey ? normalizeKey(opts.storedKey) : undefined)) : undefined;
+  if (previous && previousKey && LICENSE_RE.test(previousKey) && previousKey !== nk) {
+    try {
+      await lsPost('/v1/licenses/deactivate', { license_key: previousKey, instance_id: previous.instanceId }, 'deactivated');
+      void logLicense(context, 'deactivate.replaced', `instance ${previous.instanceId} of key ${keyTail(previousKey)}`);
+    } catch { /* offline or already gone — nothing to free */ }
+  }
+  watchDuplicate(own, context);
+  return { ok: true, instanceId: own.id, fresh: true };
+}
+
+interface OwnInstance {
+  key: string;
+  id: string;
+  at: number;              // when this window created it
+  released: boolean;
+  waitedFor?: string;      // the remembered instance it has already stood back for once
+}
+
+/**
+ * An instance this window created must be the one the machine remembers, or
+ * be released. Returns true once nothing is left to do for it.
+ *
+ * Only ever releases its OWN instance, and only after the server confirmed
+ * that the remembered one is alive. Two windows whose views of SecretStorage
+ * crossed (each reads the other's instance as the remembered one) must not
+ * release both: the one that activated later stands back for one check, by
+ * which time the earlier one has released its own and the later one, finding
+ * the "remembered" instance gone, stores its own instead.
+ */
+async function reconcileDuplicate(own: OwnInstance, context: vscode.ExtensionContext): Promise<boolean> {
+  if (own.released) { return true; }
+  try {
+    const current = await readActivation(context);
+    if (!current) { return true; }                          // deactivated on this machine meanwhile
+    if (current.instanceId === own.id) { return false; }    // ours is the remembered one; look again later
+    if (!current.key || current.key === normalizeKey(own.key)) {
+      const v = await lsPost('/v1/licenses/validate', { license_key: own.key, instance_id: current.instanceId }, 'valid');
+      if (v.valid !== true) {
+        if (!isInstanceError(v)) { return true; }
+        // The remembered instance does not exist: remember ours.
+        const again = await readActivation(context);
+        if (again?.instanceId === current.instanceId) {
+          const activation: StoredActivation = { instanceId: own.id, activatedAt: own.at, key: normalizeKey(own.key) };
+          await context.secrets.store(SECRETS_KEY, JSON.stringify(activation));
+        }
+        return false;
+      }
+      const oursIsLater = own.at > current.activatedAt || (own.at === current.activatedAt && own.id > current.instanceId);
+      if (oursIsLater && own.waitedFor !== current.instanceId) {
+        own.waitedFor = current.instanceId;
+        return false;
+      }
+    }
+    // (A remembered activation of a DIFFERENT key means this one was replaced.)
+    await lsPost('/v1/licenses/deactivate', { license_key: own.key, instance_id: own.id }, 'deactivated');
+    own.released = true;
+    void logLicense(context, 'activate.duplicate-released', `instance ${own.id}; this machine keeps ${current.instanceId}`);
+    return true;
+  } catch {
+    return false;   // keychain or network trouble: try again at the next check
   }
 }
 
-// Returns true=valid, false=invalid/limit, null=network error
-async function checkLicenseRemote(key: string, context: vscode.ExtensionContext): Promise<boolean | null> {
-  let storedStr: string | undefined;
-  try { storedStr = await context.secrets.get(SECRETS_KEY); }
-  catch { return null; } // keychain unavailable: treat like offline, never as "invalid"
+/** Re-check a new activation a few times: another window's write can arrive late. */
+function watchDuplicate(own: OwnInstance, context: vscode.ExtensionContext): void {
+  const check = (i: number) => {
+    if (i >= DUPLICATE_CHECKS_MS.length) { return; }
+    const wait = DUPLICATE_CHECKS_MS[i] - (i > 0 ? DUPLICATE_CHECKS_MS[i - 1] : 0) + Math.random() * 500;
+    const timer = setTimeout(() => {
+      reconcileDuplicate(own, context).then(done => { if (!done) { check(i + 1); } }, () => check(i + 1));
+    }, wait);
+    context.subscriptions.push({ dispose: () => clearTimeout(timer) });
+  };
+  check(0);
+}
 
-  if (!storedStr) {
-    // No stored activation — activate this machine
-    const result = await activateLicense(key, context);
-    if (result === null) { return null; }
-    return result.ok;
-  }
+type Validation = 'ok' | 'gone' | 'invalid' | null;
 
+/** Ask the server about the activation this machine remembers. null = no verdict. */
+async function validateStored(key: string, stored: StoredActivation, context: vscode.ExtensionContext): Promise<Validation> {
   try {
-    const stored: StoredActivation = JSON.parse(storedStr);
     const json = await lsPost('/v1/licenses/validate', {
       license_key: key,
       instance_id: stored.instanceId,
@@ -250,26 +564,80 @@ async function checkLicenseRemote(key: string, context: vscode.ExtensionContext)
 
     if (json.valid !== true || !isOurProduct(json.meta?.product_id)) {
       // Instance no longer exists (secrets from old install, etc.) — re-activate
-      if (typeof json.error === 'string' && json.error.toLowerCase().includes('instance')) {
+      if (isInstanceError(json)) {
         void logLicense(context, 'validate.instance-gone', `instance ${stored.instanceId}; re-activating`);
-        await context.secrets.delete(SECRETS_KEY);
-        const result = await activateLicense(key, context);
-        if (result === null) { return null; }
-        return result.ok;
+        return 'gone';
       }
       void logLicense(context, 'validate.invalid',
         `key ${keyTail(key)}, status ${json.license_key?.status ?? '?'}${typeof json.error === 'string' ? ': ' + json.error : ''}`);
-      return false;
+      return 'invalid';
     }
     void logLicense(context, 'validate.ok', `key ${keyTail(key)}, instance ${stored.instanceId}`);
-    return true;
+    if (!stored.key) {
+      // An activation stored by an older version: remember which key it is
+      // for, so Deactivate still works after the key leaves the settings.
+      try {
+        const now = await readActivation(context);
+        if (now && now.instanceId === stored.instanceId && !now.key) {
+          await context.secrets.store(SECRETS_KEY, JSON.stringify({ ...now, key: normalizeKey(key) }));
+        }
+      } catch { /* keychain unavailable: nothing lost */ }
+    }
+    return 'ok';
   } catch (e) {
     void logLicense(context, 'validate.offline', e instanceof Error ? e.message : String(e));
     return null; // network error
   }
 }
 
+/** What the license service said about a key on this machine. */
+interface RemoteVerdict {
+  valid: boolean;
+  activated: boolean;      // this check took a new activation slot
+  limitReached: boolean;
+}
+const verdict = (valid: boolean, activated = false, limitReached = false): RemoteVerdict => ({ valid, activated, limitReached });
+
+// A verdict, or null for none (network error, keychain unavailable)
+async function checkLicenseRemote(
+  key: string,
+  context: vscode.ExtensionContext,
+  opts: { user: boolean; storedKey?: string } = { user: false },
+): Promise<RemoteVerdict | null> {
+  let stored: StoredActivation | undefined;
+  try { stored = await readActivation(context); }
+  catch { return null; } // keychain unavailable: treat like offline, never as "invalid"
+
+  const nk = normalizeKey(key);
+  const storedKey = stored ? (stored.key ?? (opts.storedKey ? normalizeKey(opts.storedKey) : undefined)) : undefined;
+  let stale: string | undefined;
+  if (stored && (!storedKey || storedKey === nk)) {
+    const v = await validateStored(key, stored, context);
+    if (v === null) { return null; }
+    if (v !== 'gone') { return verdict(v === 'ok'); }
+    stale = stored.instanceId;
+  }
+
+  // No activation of this key is stored (or the stored one is gone): activate this machine
+  for (let round = 0; ; round++) {
+    const result = await ensureActivated(key, context, { user: opts.user, stale, storedKey: opts.storedKey });
+    if (result === null) { return null; }
+    if (!result.ok) { return verdict(false, false, result.limitReached); }
+    if (result.fresh) { return verdict(true, true); }
+    // Another window activated first: its activation is ours too, once the server confirms it.
+    const v = await validateStored(key, { instanceId: result.instanceId, activatedAt: 0, key: nk }, context);
+    if (v === 'ok' || v === 'invalid') { return verdict(v === 'ok'); }
+    // 'gone': that window has released it again (it was a duplicate) and this
+    // one read the old value. Look again, a few times at most.
+    if (v === null || round >= 2) { return null; }
+    stale = result.instanceId;
+  }
+}
+
 let cachedProStatus = false;
+// The key the Enter License Key command of this window has just put into the
+// settings; the settings-change handler skips that one change.
+let keyWrittenHere: string | undefined;
 
 // ── Workspace root ────────────────────────────────────────────────────────────
 // Multi-root workspaces used to be silently reduced to the first folder. Now:
@@ -300,6 +668,7 @@ async function refreshLicense(
   key: string,
   context: vscode.ExtensionContext,
   force = false,
+  known?: { verdict: RemoteVerdict | null },   // the caller has just asked the server itself
 ): Promise<boolean> {
   if (!LICENSE_RE.test(key)) {
     cachedProStatus = false;
@@ -326,7 +695,8 @@ async function refreshLicense(
   // upgrade banner (the verdict is corrected below if the server disagrees).
   if (cacheUsable) { cachedProStatus = cache.valid; }
 
-  const remote = await checkLicenseRemote(key, context);
+  const answer = known ? known.verdict : await checkLicenseRemote(key, context);
+  const remote = answer ? answer.valid : null;
 
   if (remote === null) {
     // No verdict (offline, server down or retired): a key this machine has
@@ -418,8 +788,18 @@ export function activate(context: vscode.ExtensionContext) {
         }
         return;
       }
+      // A link can carry any key. If this machine already runs on another one,
+      // say that activating swaps it out, so nobody replaces a working license
+      // by clicking through.
+      let current = normalizeKey(getLicenseKey());
+      if (!LICENSE_RE.test(current)) {
+        current = (await readActivation(context).catch(() => undefined))?.key ?? '';
+      }
+      const replaces = LICENSE_RE.test(current) && current !== key
+        ? ` This REPLACES the license key currently set up on this machine (${current.slice(0, 8)}…): that key is removed here and its activation is released.`
+        : '';
       const ok = await vscode.window.showInformationMessage(
-        `Activate Send to AI Pro on this machine with key ${key.slice(0, 8)}…?`, { modal: true }, 'Activate');
+        `Activate Send to AI Pro on this machine with key ${key.slice(0, 8)}…?${replaces}`, { modal: true }, 'Activate');
       if (ok === 'Activate') { await vscode.commands.executeCommand('sendtoai.enterLicenseKey', key); }
     },
   }));
@@ -435,7 +815,13 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async e => {
       if (e.affectsConfiguration('sendtoai.licenseKey')) {
-        const valid = await refreshLicense(getLicenseKey(), context, true).catch(() => false);
+        const key = getLicenseKey();
+        // Written by this window's own Enter License Key command, which has
+        // asked the server already and reports the result itself.
+        const own = keyWrittenHere;
+        keyWrittenHere = undefined;
+        if (own !== undefined && own === normalizeKey(key)) { return; }
+        const valid = await refreshLicense(key, context, true).catch(() => false);
         panel.sendProStatus(valid);
       }
     })
@@ -941,69 +1327,62 @@ export function activate(context: vscode.ExtensionContext) {
 
       const validating = vscode.window.setStatusBarMessage('SendToAI: Activating license…');
       try {
-        // Order matters: activate the NEW key first, and only then release the
-        // old instance. Deleting the old activation before the new one succeeded
-        // orphaned this machine's own slot whenever activation failed (limit
-        // reached, network blip), and an orphaned slot can never be freed again.
-        const oldStr = await context.secrets.get(SECRETS_KEY);
-        let oldKey = normalizeKey(getLicenseKey());
-        if (oldStr && !LICENSE_RE.test(oldKey)) {
-          // Setting was blanked but an activation is stored: does it belong to this key?
-          try {
-            const v = await lsPost('/v1/licenses/validate', { license_key: inputKey, instance_id: (JSON.parse(oldStr) as StoredActivation).instanceId }, 'valid');
-            if (v.valid === true) { oldKey = inputKey; }
-          } catch { /* offline: fall through to a fresh activation */ }
-        }
-        if (oldStr && oldKey === inputKey) {
-          // Same key re-entered: re-validate the existing activation, don't burn a slot.
-          validating.dispose();
-          const valid = await refreshLicense(inputKey, context, true);
-          panel.sendProStatus(valid);
-          vscode.window.showInformationMessage(valid
-            ? '\uD83C\uDF89 License verified! PRO features enabled.'
-            : 'SendToAI: License key is invalid, expired, or this activation no longer exists.');
-          return;
-        }
-        const result = await activateLicense(inputKey, context);
-        if (result !== null && result.ok && oldStr) {
-          // New key is active and stored — free the previous key's slot (best-effort)
-          try {
-            const old: StoredActivation = JSON.parse(oldStr);
-            if (LICENSE_RE.test(oldKey)) {
-              await lsPost('/v1/licenses/deactivate', { license_key: oldKey, instance_id: old.instanceId }, 'deactivated');
-            }
-          } catch { /* offline or already gone — nothing to free */ }
-        }
+        // Which key does the activation stored on this machine belong to? One
+        // stored by an older version does not say: it is taken to be the key
+        // in the settings, and if there is none the server is asked below.
+        const old = parseActivation(await context.secrets.get(SECRETS_KEY));
+        const settingKey = normalizeKey(getLicenseKey());
+        const oldKey = old ? (old.key ?? (LICENSE_RE.test(settingKey) ? settingKey : undefined)) : undefined;
+
+        // One call decides everything, and takes at most one activation slot:
+        // the stored activation is validated if it is for this key; otherwise
+        // the key is activated, and only after that succeeded is the instance
+        // of the key that was active before released. (Releasing first
+        // orphaned this machine's own slot whenever activation failed, and an
+        // orphaned slot can never be freed again.)
+        const answer = await checkLicenseRemote(inputKey, context, { user: true, storedKey: oldKey });
         validating.dispose();
 
-        if (result === null) {
-          vscode.window.showWarningMessage(
-            'SendToAI: Could not reach the activation server. Your key is saved; Pro switches on the next time VS Code starts with a connection (or run this command again once you are online).'
-          );
-        } else if (!result.ok) {
-          if (result.limitReached) {
+        if (answer && !answer.valid) {
+          if (settingKey === inputKey) {
+            // The key this machine is set up with was refused: Pro goes off.
+            panel.sendProStatus(await refreshLicense(inputKey, context, true, { verdict: answer }));
+          }
+          if (answer.limitReached) {
             vscode.window.showErrorMessage(
               'SendToAI: This license has reached its activation limit. ' +
               'Run "Deactivate License on This Machine" on another machine first, ' +
               'or email support@sendtoai.dev for help.'
             );
           } else {
-            vscode.window.showErrorMessage('SendToAI: License key is invalid or expired.');
+            vscode.window.showErrorMessage(old && oldKey === inputKey
+              ? 'SendToAI: License key is invalid, expired, or this activation no longer exists.'
+              : 'SendToAI: License key is invalid or expired.');
           }
           return;
         }
 
-        await vscode.workspace.getConfiguration('sendtoai').update(
-          'licenseKey', inputKey, vscode.ConfigurationTarget.Global
-        );
-        const valid = await refreshLicense(inputKey, context, true);
+        // Verified, or no answer: either way the key belongs in the settings.
+        // (Verified but not saved meant Pro for this session only, gone after
+        // a restart.) The change handler of this window is told to stand
+        // back: the result is reported right here, without a second request.
+        if (getLicenseKey() !== inputKey) {
+          keyWrittenHere = inputKey;
+          await vscode.workspace.getConfiguration('sendtoai').update(
+            'licenseKey', inputKey, vscode.ConfigurationTarget.Global
+          );
+        }
+        const valid = await refreshLicense(inputKey, context, true, { verdict: answer });
         panel.sendProStatus(valid);
 
-        if (result !== null) {
-          // The server said yes a moment ago. If the follow-up check hit a
-          // network blip, the activation still stands: show Pro, not Free.
-          if (!valid) { cachedProStatus = true; panel.sendProStatus(true); }
-          vscode.window.showInformationMessage('\uD83C\uDF89 License activated! Pro features are on.');
+        if (answer === null && !valid) {
+          vscode.window.showWarningMessage(
+            'SendToAI: Could not reach the activation server. Your key is saved; Pro switches on the next time VS Code starts with a connection (or run this command again once you are online).'
+          );
+        } else {
+          vscode.window.showInformationMessage(answer?.activated
+            ? '\uD83C\uDF89 License activated! Pro features are on.'
+            : '\uD83C\uDF89 License verified! PRO features enabled.');
         }
       } catch {
         validating.dispose();
@@ -1047,9 +1426,46 @@ export function activate(context: vscode.ExtensionContext) {
           await vscode.workspace.getConfiguration('sendtoai').update('licenseKey', undefined, vscode.ConfigurationTarget.Global);
         } catch { /* settings not writable: the slot is free either way */ }
       };
-      const key = getLicenseKey();
-      if (!LICENSE_RE.test(key)) {
+      const clearLocal = async () => {
+        await context.secrets.delete(SECRETS_KEY);
+        await context.globalState.update('sendtoai.licenseCache', undefined);
+        cachedProStatus = false;
+        panel.sendProStatus(false);
+        await forgetKey();
+      };
+      const settingKey = getLicenseKey();
+      const stored = parseActivation(await context.secrets.get(SECRETS_KEY));
+      if (!LICENSE_RE.test(settingKey) && !stored) {
         vscode.window.showInformationMessage('SendToAI: No Pro license configured on this machine.');
+        return;
+      }
+
+      // The server frees a slot only for the key the instance belongs to. An
+      // activation can outlive the key in the settings (settings.json edited,
+      // another VS Code profile, a remote window), so look for the key where
+      // it is still known: the activation itself, the settings, or the last
+      // verdict this machine verified (signed, so a hand-edited one is ignored).
+      let key = stored?.key ?? (LICENSE_RE.test(settingKey) ? settingKey : '');
+      if (stored && !key) {
+        const secret = await getCacheSecret(context);
+        const cache = context.globalState.get<LicenseCache>('sendtoai.licenseCache');
+        if (cache && secret && cacheIsAuthentic(secret, cache) && LICENSE_RE.test(cache.key)) { key = cache.key; }
+      }
+
+      if (stored && !key) {
+        const pick = await vscode.window.showWarningMessage(
+          'SendToAI: This machine holds a Pro activation, but its license key is no longer in the settings, so the activation slot cannot be released from here. ' +
+          'To free the slot, run "Send to AI: Enter License Key" with the key from your purchase e-mail first, then deactivate again. ' +
+          'Or remove the activation from this machine only; the slot then stays in use.',
+          { modal: true },
+          'Remove From This Machine Only',
+        );
+        if (pick !== 'Remove From This Machine Only') { return; }
+        void logLicense(context, 'deactivate.local-only', `instance ${stored.instanceId}; key unknown, server not contacted`);
+        await clearLocal();
+        vscode.window.showWarningMessage(
+          `SendToAI: The activation was removed from this machine only. The license server was not contacted, so the activation slot is still in use. To have it freed, e-mail support@sendtoai.dev and quote instance ${stored.instanceId}.`
+        );
         return;
       }
 
@@ -1060,8 +1476,7 @@ export function activate(context: vscode.ExtensionContext) {
       );
       if (confirm !== 'Deactivate') { return; }
 
-      const storedStr = await context.secrets.get(SECRETS_KEY);
-      if (!storedStr) {
+      if (!stored) {
         // No instance_id stored — clear local state anyway
         await context.globalState.update('sendtoai.licenseCache', undefined);
         cachedProStatus = false;
@@ -1073,7 +1488,6 @@ export function activate(context: vscode.ExtensionContext) {
 
       const deactivating = vscode.window.setStatusBarMessage('SendToAI: Deactivating…');
       try {
-        const stored: StoredActivation = JSON.parse(storedStr);
         const json = await lsPost('/v1/licenses/deactivate', {
           license_key: key,
           instance_id: stored.instanceId,
@@ -1082,13 +1496,17 @@ export function activate(context: vscode.ExtensionContext) {
 
         if (json.deactivated === true) {
           void logLicense(context, 'deactivate.ok', `instance ${stored.instanceId}`);
-          await context.secrets.delete(SECRETS_KEY);
-          await context.globalState.update('sendtoai.licenseCache', undefined);
-          cachedProStatus = false;
-          panel.sendProStatus(false);
-          await forgetKey();
+          await clearLocal();
           vscode.window.showInformationMessage(
             'SendToAI: License deactivated on this machine. You can now activate it elsewhere. To use Pro here again, enter the key from your purchase e-mail.'
+          );
+        } else if (isInstanceError(json)) {
+          // The server does not know this activation (any more): what is
+          // stored here is stale and would fail the same way every time.
+          void logLicense(context, 'deactivate.stale', `instance ${stored.instanceId} is not known to the license server; cleared locally`);
+          await clearLocal();
+          vscode.window.showInformationMessage(
+            'SendToAI: License deactivated on this machine. The license server had no activation on record for it any more, so there was no slot left to free. To use Pro here again, enter the key from your purchase e-mail.'
           );
         } else {
           vscode.window.showErrorMessage('SendToAI: Deactivation failed. Contact support@sendtoai.dev.');
