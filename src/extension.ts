@@ -1368,9 +1368,16 @@ export function activate(context: vscode.ExtensionContext) {
         // back: the result is reported right here, without a second request.
         if (getLicenseKey() !== inputKey) {
           keyWrittenHere = inputKey;
-          await vscode.workspace.getConfiguration('sendtoai').update(
-            'licenseKey', inputKey, vscode.ConfigurationTarget.Global
-          );
+          try {
+            await vscode.workspace.getConfiguration('sendtoai').update(
+              'licenseKey', inputKey, vscode.ConfigurationTarget.Global
+            );
+          } catch (e) {
+            // Nothing was written, so no change event will come to clear the
+            // flag; left set, it would swallow a later, real change to this key.
+            keyWrittenHere = undefined;
+            throw e;
+          }
         }
         const valid = await refreshLicense(inputKey, context, true, { verdict: answer });
         panel.sendProStatus(valid);
