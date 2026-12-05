@@ -337,27 +337,50 @@ export interface CompiledRule {
   segs:     (SegGlob | null)[];      // otherwise one entry per path segment; null = `**`
   minSegs:  number;
   globstar: boolean;
+  alt:      CompiledRule | null;     // a second form of the same line (see splitGluedGlobstar); either may match
 }
 
 /** Windows and macOS file systems do not distinguish case, and neither does git there. */
 export const FOLD_CASE = process.platform === 'win32' || process.platform === 'darwin';
 
-/**
- * Compiles one gitignore pattern. Returns null only for lines that are not
- * patterns at all (empty, a lone `!` or `/`); no pattern is ever dropped for
- * being long or wildcard-heavy.
- */
-export function compilePattern(raw: string, fold: boolean = FOLD_CASE): CompiledRule | null {
-  const isNeg = raw.startsWith('!');
-  let p = isNeg ? raw.slice(1) : raw;
-  let dirOnly = false;
-  while (p.endsWith('/')) { dirOnly = true; p = p.slice(0, -1); }
-  if (!p) { return null; }
-
-  if (!p.includes('/')) {
-    return { isNeg, dirOnly, fold, base: compileSegment(p, fold), segs: [], minSegs: 1, globstar: false };
+// git compares the literal start of a path pattern as plain text and hands
+// only the remainder to its glob matcher (dir.c match_pathname). A `**` that
+// directly follows that literal start is therefore at the START of what the
+// matcher sees, and counts as a real `**/` although no slash precedes it:
+//   build**/x   matches  buildx, build/x, build-a/x and build-a/b/c/x.
+// The documented reading (`**` = `*` here) would let buildx and build-a/b/c/x
+// into a bundle that git keeps out of the repository, so git's actual
+// behaviour is reproduced as two ordinary patterns:
+//   glued   <literal><rest>           the `**/` matched nothing
+//   spread  <literal>*/**/<rest>      it matched the segment's tail and any folders
+// With nothing after the `**`, git matches everything that starts with the
+// literal: `<literal>*` and all that lies below it (which matters for a
+// negated line such as `!/keep**`, the only way to reach below an entry).
+// `p` has no leading slash. Null when the pattern has no such `**`.
+function splitGluedGlobstar(p: string): { glued: string; spread: string } | null {
+  let n = 0;
+  while (n < p.length && p[n] !== '*' && p[n] !== '?' && p[n] !== '[' && p[n] !== '\\') { n++; }
+  if (n === 0 || p[n - 1] === '/' || p[n] !== '*' || p[n + 1] !== '*') { return null; }
+  // The run of stars must end the pattern or be followed by a slash; after it,
+  // further `/**` groups add nothing (`a**/**/b` is `a**/b`).
+  let i = n;
+  for (;;) {
+    let j = i;
+    while (p[j] === '*') { j++; }
+    if (j - i < 2 || (j < p.length && p[j] !== '/')) { break; }
+    while (p[j] === '/') { j++; }
+    i = j;
   }
-  // A slash at the start or in the middle ties the pattern to the folder of its ignore file.
+  if (i === n) { return null; }
+  const literal = p.slice(0, n);
+  const rest = p.slice(i);
+  if (!rest) { return { glued: literal + '*', spread: literal + '*/**' }; }
+  return { glued: literal + rest, spread: `${literal}*/**/${rest}` };
+}
+
+// A pattern that contains a slash: tied to the folder of its ignore file,
+// one glob per path segment, `**` segments spanning any number of folders.
+function compilePath(p: string, isNeg: boolean, dirOnly: boolean, fold: boolean): CompiledRule | null {
   const segs: (SegGlob | null)[] = [];
   let minSegs = 0;
   let globstar = false;
@@ -373,7 +396,30 @@ export function compilePattern(raw: string, fold: boolean = FOLD_CASE): Compiled
   }
   if (segs.length === 0) { return null; }
   if (segs.length === 1 && segs[0] === null) { minSegs = 1; }   // `/**`: everything below
-  return { isNeg, dirOnly, fold, base: null, segs, minSegs, globstar };
+  return { isNeg, dirOnly, fold, base: null, segs, minSegs, globstar, alt: null };
+}
+
+/**
+ * Compiles one gitignore pattern. Returns null only for lines that are not
+ * patterns at all (empty, a lone `!` or `/`); no pattern is ever dropped for
+ * being long or wildcard-heavy.
+ */
+export function compilePattern(raw: string, fold: boolean = FOLD_CASE): CompiledRule | null {
+  const isNeg = raw.startsWith('!');
+  let p = isNeg ? raw.slice(1) : raw;
+  let dirOnly = false;
+  while (p.endsWith('/')) { dirOnly = true; p = p.slice(0, -1); }
+  if (!p) { return null; }
+
+  if (!p.includes('/')) {
+    return { isNeg, dirOnly, fold, base: compileSegment(p, fold), segs: [], minSegs: 1, globstar: false, alt: null };
+  }
+  // A slash at the start or in the middle ties the pattern to the folder of its ignore file.
+  const glued = splitGluedGlobstar(p[0] === '/' ? p.slice(1) : p);
+  if (glued === null) { return compilePath(p, isNeg, dirOnly, fold); }
+  const rule = compilePath(glued.glued, isNeg, dirOnly, fold);
+  if (rule !== null) { rule.alt = compilePath(glued.spread, isNeg, dirOnly, fold); }
+  return rule;
 }
 
 // Does the rule match the path segs[from..]? (`from` = depth of the rule's ignore file.)
@@ -428,6 +474,10 @@ export interface IgnoreFrame {
   rules:  CompiledRule[];
 }
 
+function ruleMatches(r: CompiledRule, name: string, segs: string[], depth: number): boolean {
+  return r.base !== null ? segMatch(r.base, name) : pathMatch(r, segs, depth);
+}
+
 // git's last_matching_pattern: the first frame (deepest first) with a matching
 // line decides. `isDir === undefined` means "unknown" and lets dir-only rules match.
 function lastMatch(frame: IgnoreFrame | null, segs: string[], isDir: boolean | undefined): boolean {
@@ -437,7 +487,7 @@ function lastMatch(frame: IgnoreFrame | null, segs: string[], isDir: boolean | u
     for (let i = rules.length - 1; i >= 0; i--) {
       const r = rules[i];
       if (r.dirOnly && isDir === false) { continue; }
-      if (r.base !== null ? segMatch(r.base, name) : pathMatch(r, segs, f.depth)) { return !r.isNeg; }
+      if (ruleMatches(r, name, segs, f.depth) || (r.alt !== null && ruleMatches(r.alt, name, segs, f.depth))) { return !r.isNeg; }
     }
   }
   return false;
