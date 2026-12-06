@@ -45,8 +45,20 @@ exports.run = async function run(api) {
     fs.mkdirSync(at('src'), { recursive: true });
     fs.writeFileSync(at('src/Bom.cs'), Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('using System;\r\nclass A { }\r\n')]));
     fs.writeFileSync(path.join(outside, 'linked.md'), 'OUTSIDE\n');
-    fs.symlinkSync(outside, at('linkdir'), 'dir');
-    fs.symlinkSync(path.join(outside, 'linked.md'), at('notes.md'), 'file');
+    // Windows lets only an account with the symlink privilege (administrator
+    // or Developer Mode) create a file link. A junction needs none, so the
+    // folder case runs everywhere; the file case is left out where the link
+    // cannot be made.
+    fs.symlinkSync(outside, at('linkdir'), process.platform === 'win32' ? 'junction' : 'dir');
+    let fileLink = true;
+    try {
+      fs.symlinkSync(path.join(outside, 'linked.md'), at('notes.md'), 'file');
+    } catch (e) {
+      if (e.code !== 'EPERM') { throw e; }
+      fileLink = false;
+    }
+    const notesBlock = fileLink ? '```md ' + DIR + '/notes.md\nWRITTEN THROUGH FILE SYMLINK\n```\n\n' : '';
+    const linkdirBlock = '```txt ' + DIR + '/linkdir/target.txt\nWRITTEN THROUGH DIR SYMLINK\n```\n';
 
     // 1. The file a reply names is the file that is offered: dynamic-route
     //    folders and dot-directories used to be cut down to page.tsx and
@@ -67,9 +79,9 @@ exports.run = async function run(api) {
     assert.match(p.items[0].description, /read from a sentence/);
 
     // 3. Symlinks that lead out of the workspace are refused, for an existing target and for a new file under a linked folder.
-    p = await plan('```md ' + DIR + '/notes.md\nWRITTEN THROUGH FILE SYMLINK\n```\n\n```txt ' + DIR + '/linkdir/target.txt\nWRITTEN THROUGH DIR SYMLINK\n```\n');
+    p = await plan(notesBlock + linkdirBlock);
     assert.deepEqual(p.items, []);
-    assert.deepEqual(p.outside.sort(), [`${DIR}/linkdir/target.txt`, `${DIR}/notes.md`]);
+    assert.deepEqual(p.outside.sort(), [`${DIR}/linkdir/target.txt`, ...(fileLink ? [`${DIR}/notes.md`] : [])]);
 
     // 4. On a case-sensitive file system Utils.ts and utils.ts are two files.
     if (process.platform === 'linux') {
@@ -98,9 +110,10 @@ exports.run = async function run(api) {
       + '```txt ' + DIR + '/src/crlf.txt\none\n2\nthree\n```\n\n'
       + DIR + '/src/Bom.cs\n<<<<<<< SEARCH\nclass A { }\n=======\nclass B { }\n>>>>>>> REPLACE\n\n'
       + '```yaml ' + DIR + '/.github/workflows/ci.yml\nname: CI-from-AI\n```\n\n'
-      + '```md ' + DIR + '/notes.md\nWRITTEN THROUGH FILE SYMLINK\n```\n');
+      + notesBlock + linkdirBlock);
     assert.equal(read('app/blog/[slug]/page.tsx'), 'export default function New() { return null }\n', 'the [slug] file is the one replaced, final newline kept');
-    assert.equal(read('app/users/[id]/page.tsx'), 'export default function User() { return null }\n', 'new file under [id], with a final newline');
+    // A new file gets the editor's default line ending, which is CRLF on Windows.
+    assert.equal(read('app/users/[id]/page.tsx'), 'export default function User() { return null }' + os.EOL, 'new file under [id], with a final newline');
     assert.equal(read('page.tsx'), 'export const ROOT_PAGE = true;\n', 'a page.tsx elsewhere is untouched');
     assert.equal(read('src/crlf.txt'), 'one\r\n2\r\nthree\r\n', 'CRLF and the final line break survive a whole-file replacement');
     const bom = fs.readFileSync(at('src/Bom.cs'));
@@ -108,6 +121,7 @@ exports.run = async function run(api) {
     assert.equal(bom.subarray(3).toString('utf8'), 'using System;\r\nclass B { }\r\n');
     assert.equal(read('.github/workflows/ci.yml'), 'name: CI\non: [push]\n', 'the unticked workflow file is not written');
     assert.equal(fs.readFileSync(path.join(outside, 'linked.md'), 'utf8'), 'OUTSIDE\n', 'nothing is written through the symlink');
+    assert.deepEqual(fs.readdirSync(outside), ['linked.md'], 'nothing is written through the linked folder');
   } finally {
     await vscode.commands.executeCommand('workbench.action.closeAllEditors');
     fs.rmSync(dir, { recursive: true, force: true });
