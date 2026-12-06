@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker, { disableKeysForOrder } from '../src/index.js';
 import { handleLicense, importFromLemonSqueezy, getRecord, PRODUCT_ID } from '../src/licenses.js';
+import { LicenseStore, withStore } from '../src/store.js';
 
 const KEY = '38B1460A-5104-4067-A91D-77B872934D51';
 const OTHER = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE';
@@ -54,6 +55,56 @@ test('activate hands out a new instance until the limit, then says "activation l
   assert.equal(d.body.deactivated, true);
   const again = await call('activate', { license_key: KEY, instance_name: 'third' }, env);
   assert.equal(again.body.activated, true, 'deactivating frees a slot');
+});
+
+test('activating again from the same install returns the slot it holds instead of taking another', async () => {
+  const env = { LICENSES: memoryKv(), LS_FALLBACK: 'off' };
+  await seed(env.LICENSES);                                  // limit 2, one slot used
+  const name = 'desktop-1a2b3c4d';                           // what the extension sends: <hostname>-<install id>
+  const first = await call('activate', { license_key: KEY, instance_name: name }, env);
+  assert.equal(first.body.activated, true);
+  assert.equal(first.body.license_key.activation_usage, 2);
+
+  // The answer never reached the machine (timeout), so it asks again. The key is at its limit now.
+  const retry = await call('activate', { license_key: KEY, instance_name: name }, env);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.activated, true, 'not refused with "activation limit"');
+  assert.equal(retry.body.instance.id, first.body.instance.id, 'the same activation, not a new one');
+  assert.equal(retry.body.license_key.activation_usage, 2, 'no extra slot taken');
+  assert.equal((await getRecord(env.LICENSES, KEY)).instances.length, 2);
+
+  // Two windows starting at once: one slot between them. Through the
+  // Durable Object store, as deployed: it applies one change at a time.
+  const storage = new Map();
+  const durable = new LicenseStore({ storage: { get: async (k) => storage.get(k), put: async (k, v) => { storage.set(k, v); } } }, { LICENSES: memoryKv() });
+  const env2 = { ...withStore({ LICENSES: memoryKv(), LICENSE_STORE: { idFromName: () => 'id', get: () => durable } }), LS_FALLBACK: 'off' };
+  await seed(env2.LICENSES, { activation_limit: 5 });
+  const both = await Promise.all([1, 2, 3].map(() => call('activate', { license_key: KEY, instance_name: name }, env2)));
+  assert.equal(new Set(both.map(r => r.body.instance.id)).size, 1);
+  assert.equal((await getRecord(env2.LICENSES, KEY)).instances.length, 2);
+
+  // An install that activated at Lemon Squeezy and was imported keeps that activation too.
+  const env4 = { LICENSES: memoryKv(), LS_FALLBACK: 'off' };
+  await seed(env4.LICENSES, { instances: [{ id: 'inst-old', name: 'laptop-1234abcd', created_at: '2026-10-31T00:00:00Z', src: 'ls' }] });
+  const again = await call('activate', { license_key: KEY, instance_name: 'laptop-1234abcd' }, env4);
+  assert.equal(again.body.instance.id, 'inst-old');
+
+  // After a deactivation the same install gets a fresh activation, not the removed one.
+  await call('deactivate', { license_key: KEY, instance_id: first.body.instance.id }, env);
+  const fresh = await call('activate', { license_key: KEY, instance_name: name }, env);
+  assert.equal(fresh.body.activated, true);
+  assert.notEqual(fresh.body.instance.id, first.body.instance.id);
+
+  // A name without an install id identifies no machine: each activation is its own slot, as before.
+  const env3 = { LICENSES: memoryKv(), LS_FALLBACK: 'off' };
+  await seed(env3.LICENSES, { activation_limit: 5 });
+  const g1 = await call('activate', { license_key: KEY, instance_name: 'laptop' }, env3);
+  const g2 = await call('activate', { license_key: KEY, instance_name: 'laptop' }, env3);
+  assert.notEqual(g1.body.instance.id, g2.body.instance.id);
+
+  // A disabled key is still refused, held slot or not.
+  await seed(env2.LICENSES, { disabled: true, instances: [{ id: 'i1', name, created_at: '2026-10-31T00:00:00Z', src: 'own' }] });
+  assert.equal((await call('activate', { license_key: KEY, instance_name: name }, env2)).body.activated, false);
 });
 
 test('a disabled key is refused; an unknown instance says "instance" so the extension re-activates', async () => {

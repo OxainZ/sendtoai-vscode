@@ -70,4 +70,7 @@ exports.run = async function run() {
 
   // 4. License state machine with no key: free tier, no crash
   assert.equal(api._test.isPro(), false);
+
+  // 5. Apply AI Reply: the right file, safe defaults, intact encoding
+  await require('./apply.js').run(api);
 };

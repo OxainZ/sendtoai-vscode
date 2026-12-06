@@ -143,6 +143,39 @@ test('dispute: disabled when opened, enabled again when won, but a refund stays 
   assert.equal((await getRecord(env.LICENSES, key)).disabled, true, 'refunded keys stay off');
 });
 
+test('a disputed purchase that is then refunded stays off when the dispute closes in our favour', async () => {
+  // Stripe's own advice for an inquiry is a full refund; it then closes as
+  // warning_closed. Managed Payments can also refund a disputed sale itself.
+  for (const status of ['warning_closed', 'won']) {
+    const { env } = doEnv();
+    const { key } = await issueFromSession(paidSession(), env);
+    await webhook(env, { type: 'charge.dispute.created', data: { object: { payment_intent: 'pi_1' } } });
+    const refund = await webhook(env, { type: 'charge.refunded', data: { object: { payment_intent: 'pi_1', refunded: true } } });
+    assert.equal(refund.body.status, 'disabled');
+    assert.equal((await getRecord(env.LICENSES, key)).disabled_reason, 'refund');
+    const closed = await webhook(env, { type: 'charge.dispute.closed', data: { object: { payment_intent: 'pi_1', status } } });
+    assert.equal(closed.body.status, 'unchanged');
+    assert.equal((await getRecord(env.LICENSES, key)).disabled, true, `refunded, so off after ${status}`);
+  }
+});
+
+test('refund, dispute and dispute-won all arriving before the sale event still end with a disabled key', async () => {
+  const { env } = doEnv();
+  await webhook(env, { type: 'charge.refunded', data: { object: { payment_intent: 'pi_1', refunded: true } } });
+  await webhook(env, { type: 'charge.dispute.created', data: { object: { payment_intent: 'pi_1' } } });
+  await webhook(env, { type: 'charge.dispute.closed', data: { object: { payment_intent: 'pi_1', status: 'won' } } });
+  const r = await issueFromSession(paidSession(), env);
+  assert.equal(r.record.disabled, true);
+  assert.equal(r.record.disabled_reason, 'refund');
+});
+
+test('a dispute alone, known only from its marker, is still undone when it is won', async () => {
+  const { env } = doEnv();
+  await webhook(env, { type: 'charge.dispute.created', data: { object: { payment_intent: 'pi_1' } } });
+  await webhook(env, { type: 'charge.dispute.closed', data: { object: { payment_intent: 'pi_1', status: 'won' } } });
+  assert.equal((await issueFromSession(paidSession(), env)).record.disabled, false);
+});
+
 test('key e-mail: a wrong API key is retried later, a refused address is permanent', async () => {
   const { env } = doEnv(undefined, { RESEND_API_KEY: 're_x' });
   const { record: issued, key } = await issueFromSession(paidSession(), env);
