@@ -135,7 +135,7 @@ After buying, the confirmation page activates Pro in one click; **Enter License 
 ```
 
 ### Custom ignore patterns
-Create a `.sendtoaiignore` in your project root — same syntax as `.gitignore`:
+Create a `.sendtoaiignore` in your project root, or in any subfolder — same syntax and scoping as `.gitignore`:
 
 ```
 # .sendtoaiignore
@@ -143,6 +143,8 @@ secrets/**
 *.generated.ts
 docs/
 ```
+
+Every `.gitignore` inside the folder you opened is honoured the way git does it: one per folder, each applying to its own folder and below, deeper files winning over shallower ones, plus the repository's `info/exclude`. (Ignore files above the opened folder and your global git ignore file are not read.) In a folder that has both files, `.sendtoaiignore` is read last, so it has the final word there. The built-in credential rules (`.env` files, keys, cloud credentials…) apply on top and cannot be switched off with a `!` pattern.
 
 ---
 

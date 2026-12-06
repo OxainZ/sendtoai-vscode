@@ -1,10 +1,11 @@
 import * as vscode from 'vscode';
 import * as https from 'https';
+import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { SendToAIPanel, PanelRequest } from './panel';
-import { buildBundle, scanProjectTree } from './bundler';
+import { buildBundle, scanProjectTree, IgnoreIndex, isSecretName, isSecretPath, isInCredentialDir, holdsCredentials } from './bundler';
 import { parseReply, applySearchReplace, groupReplyEdits, looksPartial, withFinalNewline } from './reply';
 import { resolveWriteTarget } from './applyTarget';
 import { estimateTokens } from './bundler';
@@ -724,6 +725,43 @@ async function refreshLicense(
   return remote;
 }
 
+// ── Ignore rules that could not be applied ───────────────────────────────────
+// An ignore file that is unreadable, oversized or a symlink means files the
+// user meant to exclude may be bundled. Say so (once per message), never skip
+// it silently.
+const toldIgnoreWarnings = new Set<string>();
+function reportIgnoreWarnings(warnings: string[] | undefined): void {
+  const fresh = (warnings ?? []).filter(w => !toldIgnoreWarnings.has(w));
+  if (fresh.length === 0) { return; }
+  fresh.forEach(w => toldIgnoreWarnings.add(w));
+  const more = fresh.length > 3 ? ` (and ${fresh.length - 3} more)` : '';
+  void vscode.window.showWarningMessage(
+    `SendToAI: some ignore rules could not be applied, so files they cover may end up in a bundle. ${fresh.slice(0, 3).join(' ')}${more}`);
+}
+
+// ── Single-file copy guard ────────────────────────────────────────────────────
+// "Copy File or Selection for AI" reads one file the user pointed at, with no
+// directory walk. It still must not hand out a credentials file:
+//   'secret'  — built-in secret rule (by name, by credentials folder, or the
+//               real file behind a symlink): never copied
+//   'ignored' — excluded by the user's own ignore files: copied only after an
+//               explicit confirmation
+export async function singleFileGuard(target: vscode.Uri): Promise<'secret' | 'ignored' | undefined> {
+  if (isSecretName(path.posix.basename(target.path), false)) { return 'secret'; }
+  if (target.scheme !== 'file') { return undefined; }
+  if (isInCredentialDir(target.fsPath)) { return 'secret'; }
+  try {
+    // A link named notes.txt may point at ~/.ssh/id_rsa: judge the real file too.
+    const real = await fs.promises.realpath(target.fsPath);
+    if (isSecretName(path.basename(real), false) || isInCredentialDir(real)) { return 'secret'; }
+  } catch { /* not on disk yet (new, unsaved): nothing to resolve */ }
+  const folder = vscode.workspace.getWorkspaceFolder(target);
+  if (!folder) { return undefined; }
+  const rel = path.relative(folder.uri.fsPath, target.fsPath).replace(/\\/g, '/');
+  const verdict = await (await IgnoreIndex.load(folder.uri)).classify(rel);
+  return verdict === 'secret' || verdict === 'ignored' ? verdict : undefined;
+}
+
 /** A key as typed or pasted, in the one form everything else compares: trimmed, upper case. */
 export function normalizeKey(raw: string): string {
   return String(raw ?? '').replace(/[\s​﻿]+/g, '').toUpperCase();
@@ -957,6 +995,7 @@ export function activate(context: vscode.ExtensionContext) {
     try {
       const tree = await scanProjectTree(root);
       panel.updateTree(tree);
+      reportIgnoreWarnings(tree.ignoreWarnings);
     } catch (e) {
       vscode.window.showErrorMessage(`SendToAI: scan failed — ${e}`);
     }
@@ -1090,6 +1129,7 @@ export function activate(context: vscode.ExtensionContext) {
       await vscode.env.clipboard.writeText(result.bundle);
       lastBundle = { text: result.bundle, folderName: result.folderName };
       panel.updateStats(result, estimateCost(result.tokenEstimate));
+      reportIgnoreWarnings(result.ignoreWarnings);
       if (result.trimmedFrom) {
         // Value first, then the ask — and state plainly what was done, so the
         // free bundle is never silently partial.
@@ -1138,6 +1178,7 @@ export function activate(context: vscode.ExtensionContext) {
       const ed = vscode.window.activeTextEditor;
       const target = uri ?? ed?.document.uri;
       if (!target) { vscode.commands.executeCommand('sendtoai.panel.focus'); return; }
+      const targetName = path.posix.basename(target.path) || 'that file';
       try {
         // What is on screen is the truth: an open document (unsaved edits and
         // untitled editors included) wins over the copy on disk.
@@ -1149,17 +1190,34 @@ export function activate(context: vscode.ExtensionContext) {
             return;
           }
         }
+        // The same secret rules as every bundle: pointing at a credentials
+        // file by hand (or by a mis-click) does not put it on the clipboard.
+        const guard = await singleFileGuard(target);
+        if (guard === 'secret') {
+          vscode.window.showWarningMessage(`SendToAI: ${targetName} looks like a credentials file, so it was not copied. Secrets are never sent to an AI.`);
+          return;
+        }
+        if (guard === 'ignored') {
+          const go = await vscode.window.showWarningMessage(
+            `${targetName} is excluded by your ignore files (.gitignore / .sendtoaiignore). Copy it for AI anyway?`,
+            { modal: true }, 'Copy anyway');
+          if (go !== 'Copy anyway') { return; }
+        }
         // A non-empty selection means "send just this" — the fastest possible path.
         const sel = ed && !ed.selection.isEmpty && ed.document.uri.toString() === target.toString()
           ? ed.document.getText(ed.selection)
           : doc ? doc.getText() : Buffer.from(await vscode.workspace.fs.readFile(target)).toString('utf8');
+        if (holdsCredentials(targetName, sel)) {
+          vscode.window.showWarningMessage(`SendToAI: ${targetName} defines password, token or key entries, so it was not copied.`);
+          return;
+        }
         const rel = target.scheme === 'untitled' ? 'untitled' : vscode.workspace.asRelativePath(target);
         await vscode.env.clipboard.writeText(`FILE: ${rel}\n\n${sel}`);
         vscode.window.showInformationMessage(
           `\u2705 Copied ${rel} \u00b7 ~${estimateTokens(sel).toLocaleString()} tokens`);
         void maybeAskForReview(context);
       } catch {
-        vscode.window.showErrorMessage(`SendToAI: Could not read ${path.basename(target.fsPath) || 'that file'}.`);
+        vscode.window.showErrorMessage(`SendToAI: Could not read ${targetName}.`);
       }
     }),
     vscode.commands.registerCommand('sendtoai.bundleProject', async (uri?: vscode.Uri) => {
@@ -1198,6 +1256,9 @@ export function activate(context: vscode.ExtensionContext) {
           d.severity === vscode.DiagnosticSeverity.Error || d.severity === vscode.DiagnosticSeverity.Warning);
         if (relevant.length === 0) { continue; }
         const rel = path.relative(rootPath, fp).replace(/\\/g, '/');
+        // A linter or secret scanner can quote the offending line in its
+        // message; for a credentials file that line IS the secret.
+        if (isSecretPath(rel)) { continue; }
         errorFiles.add(rel);
         for (const d of relevant) {
           const sev = d.severity === vscode.DiagnosticSeverity.Error ? 'ERROR' : 'WARN';
@@ -1227,6 +1288,7 @@ export function activate(context: vscode.ExtensionContext) {
         // Keep the panel's stats and "Copy Again" on THIS bundle, and report
         // the files that are really in it (ignored paths are left out).
         panel.updateStats(result, estimateCost(result.tokenEstimate));
+        reportIgnoreWarnings(result.ignoreWarnings);
         const skipped = errorFiles.size - result.fileCount;
         vscode.window.showInformationMessage(
           `✅ Copied! ${result.fileCount} file(s) with problems + ${problemLines.length} diagnostics · ~${result.tokenEstimate.toLocaleString()} tokens` +

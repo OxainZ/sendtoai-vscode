@@ -19,6 +19,10 @@ function prepareFixture() {
   fs.writeFileSync(path.join(fixture, 'big.csv'), 'x'.repeat(1_100_000));
   fs.mkdirSync(path.join(fixture, 'dist'), { recursive: true });
   fs.writeFileSync(path.join(fixture, 'dist', 'bundle.js'), 'console.log("built")\n');
+  // Named in the fixture's own packages/api/.gitignore, so git will not take
+  // it as a committed file. Obviously fake on purpose.
+  fs.writeFileSync(path.join(fixture, 'packages', 'api', 'local-secrets.ts'),
+    'export const apiKey = "FAKE_SECRET_DO_NOT_USE_NESTED_IGNORE";\n');
 }
 
 (async () => {

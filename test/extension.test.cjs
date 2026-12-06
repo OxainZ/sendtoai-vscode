@@ -363,3 +363,53 @@ test('looksPartial: fragments and elided blocks are flagged, real files are not'
   assert.equal(looksPartial('const a = 1;', undefined), undefined, 'a new file');
   assert.equal(looksPartial('const xs = [...existing, 1];\nconsole.log("... other things");', undefined), undefined, 'spread syntax is not an elision');
 });
+
+// ── Single-file copy guard ────────────────────────────────────────────────────
+{
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const vscode = require('./vscode-stub.cjs');
+  const { singleFileGuard } = require('../out/extension.js');
+
+  test('single-file copy: credentials are refused, ignored files need a confirmation', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sendtoai-guard-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'sendtoai-guard-out-'));
+    t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); });
+    const write = (base, rel, text = 'x') => {
+      fs.mkdirSync(path.dirname(path.join(base, rel)), { recursive: true });
+      fs.writeFileSync(path.join(base, rel), text);
+      return vscode.Uri.file(path.join(base, rel));
+    };
+    const before = vscode.workspace.getWorkspaceFolder;
+    t.after(() => { vscode.workspace.getWorkspaceFolder = before; });
+    vscode.workspace.getWorkspaceFolder = (uri) =>
+      uri.fsPath.startsWith(root + path.sep) ? { uri: vscode.Uri.file(root) } : undefined;
+
+    write(root, 'packages/api/.gitignore', 'local-secrets.ts\n');
+    assert.equal(await singleFileGuard(write(root, 'src/main.ts')), undefined);
+    assert.equal(await singleFileGuard(write(root, 'dist/app.js')), undefined, 'build output may be copied by hand');
+    assert.equal(await singleFileGuard(write(root, 'prod.env')), 'secret');
+    assert.equal(await singleFileGuard(write(root, '.ENV')), 'secret');
+    assert.equal(await singleFileGuard(write(root, 'config/service_account.json')), 'secret');
+    assert.equal(await singleFileGuard(write(root, '.aws/config')), 'secret');
+    assert.equal(await singleFileGuard(write(root, 'packages/api/local-secrets.ts')), 'ignored');
+    assert.equal(await singleFileGuard(write(root, 'packages/web/local-secrets.ts')), undefined);
+    write(root, '.sendtoaiignore', 'never-send.log\n');
+    assert.equal(await singleFileGuard(write(root, 'never-send.log')), 'ignored', 'the user\'s rule outranks "just a log file"');
+    assert.equal(await singleFileGuard(write(root, 'other.log')), undefined);
+    // outside any workspace folder: the name and a credentials folder still count
+    assert.equal(await singleFileGuard(write(outside, '.ssh/config')), 'secret');
+    assert.equal(await singleFileGuard(write(outside, 'id_ed25519')), 'secret');
+    assert.equal(await singleFileGuard(write(outside, 'notes.txt')), undefined);
+    // an untitled editor has no file behind it
+    const untitled = vscode.Uri.file('Untitled-1'); untitled.scheme = 'untitled';
+    assert.equal(await singleFileGuard(untitled), undefined);
+
+    if (process.platform !== 'win32') {
+      const key = write(outside, 'keys/id_rsa');
+      fs.symlinkSync(key.fsPath, path.join(root, 'innocent.txt'));
+      assert.equal(await singleFileGuard(vscode.Uri.file(path.join(root, 'innocent.txt'))), 'secret', 'the file behind a link is judged');
+    }
+  });
+}
