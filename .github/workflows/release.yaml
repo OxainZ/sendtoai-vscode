@@ -11,8 +11,9 @@
 #      -> Required reviewers: yourself (free on public repos). Every publish
 #      then needs one explicit click, which is the control a hijacked push
 #      cannot bypass.
-#   3. Optional Open VSX (Cursor / Windsurf / VSCodium users): add the token as
-#      the OVSX_PAT secret of the "marketplace" environment.
+#   3. Open VSX (Cursor / Windsurf / VSCodium users, linked from the README):
+#      add the token as the OVSX_PAT secret of the "marketplace" environment.
+#      "Check Open VSX token" (Actions tab) verifies it without publishing.
 #
 # Release: bump "version" in package.json + CHANGELOG, commit, then
 #   git tag v3.11.0 && git push origin v3.11.0
@@ -26,19 +27,21 @@ on:
 permissions:
   contents: read
 
-jobs:
-  publish:
-    runs-on: ubuntu-latest
-    environment: marketplace
-    permissions:
-      contents: read
-      id-token: write   # OIDC token for Marketplace Trusted Publishing
-    env:
-      OVSX_PAT: ${{ secrets.OVSX_PAT }}   # job-level so the step `if` below can see it
-    steps:
-      - uses: actions/checkout@v7
+# A tag is published only after the same checks as CI have passed on it, and
+# what is published is the VSIX those checks packaged, not a second build.
+#
+# If a publish step fails (Open VSX down, token expired), fix the cause and use
+# "Re-run failed jobs": both publish steps skip a version that is already
+# there, so a re-run finishes the release instead of failing on the first step.
 
-      - uses: actions/setup-node@v7
+jobs:
+  verify:
+    name: Test and package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -49,23 +52,71 @@ jobs:
         run: |
           PKG="v$(node -p "require('./package.json').version")"
           if [ "$PKG" != "${GITHUB_REF_NAME}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match package.json ${PKG}" >&2
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json ${PKG}"
             exit 1
           fi
 
-      - run: npm run compile
+      - name: Lint
+        run: npm run lint
+
+      - name: Compile + unit tests
+        run: npm test
+
+      - name: License Worker tests
+        run: npm run test:worker
+
+      - name: End-to-end (real VS Code, fixture workspace, webview must respond)
+        run: xvfb-run -a npm run test:e2e
+
+      - name: Audit shipped dependencies
+        run: npm audit --omit=dev
 
       - name: Package VSIX
         run: npx @vscode/vsce package --out "sendtoai-${GITHUB_REF_NAME#v}.vsix"
 
-      - name: Publish to Visual Studio Marketplace (Trusted Publishing)
-        run: npx @vscode/vsce publish --oidc --packagePath "sendtoai-${GITHUB_REF_NAME#v}.vsix"
+      - name: List VSIX contents (catches leaked files)
+        run: npx @vscode/vsce ls
 
-      - name: Publish to Open VSX
-        if: ${{ env.OVSX_PAT != '' }}
-        run: npx ovsx publish "sendtoai-${GITHUB_REF_NAME#v}.vsix"
-
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sendtoai-release-vsix
           path: '*.vsix'
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: marketplace
+    permissions:
+      contents: read
+      id-token: write   # OIDC token for Marketplace Trusted Publishing
+    env:
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci   # vsce and ovsx at the versions in package-lock.json
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sendtoai-release-vsix
+
+      - name: Publish to Visual Studio Marketplace (Trusted Publishing)
+        run: npx @vscode/vsce publish --oidc --skip-duplicate --packagePath "sendtoai-${GITHUB_REF_NAME#v}.vsix"
+
+      # The README sends Cursor, Windsurf and VSCodium users to Open VSX, so a
+      # release that skips it leaves them on the old version. A missing token
+      # is therefore an error, not a silent skip.
+      - name: Publish to Open VSX
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::error::OVSX_PAT is not set in the marketplace environment, so ${GITHUB_REF_NAME} was NOT published to Open VSX. Add the secret, then re-run this job."
+            exit 1
+          fi
+          npx ovsx publish "sendtoai-${GITHUB_REF_NAME#v}.vsix" --skip-duplicate

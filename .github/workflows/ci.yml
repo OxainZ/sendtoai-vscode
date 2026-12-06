@@ -21,6 +21,9 @@ jobs:
 
       - run: npm ci
 
+      - name: Lint
+        run: npm run lint
+
       - name: Compile + unit tests
         run: npm test
 
