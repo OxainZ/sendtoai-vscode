@@ -3,6 +3,98 @@
 All notable changes to **Send to AI** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [3.19.0] — 2026-12-05
+
+A second round of audit fixes. Four things could go wrong in 3.18.0: Apply AI
+Reply could write the wrong file, Compact and Minimal could change your code,
+a secret could end up in a bundle, and one machine could use several
+activation slots.
+
+### Fixed
+
+**Apply AI Reply**
+- **It writes the file the reply names.** `app/blog/[slug]/page.tsx` was
+  offered as `page.tsx`, `src/routes/+page.svelte` as `page.svelte`,
+  `.github/workflows/ci.yml` as `github/workflows/ci.yml`, and
+  `packages/@acme/ui/src/index.ts` lost its `@acme` folder. Two replies for
+  different `page.tsx` files were merged into one. Paths are now taken whole,
+  exactly as written.
+- **A symlink can no longer carry a write out of the workspace.** A link that
+  leads outside, or nowhere, is refused with a message.
+- A sentence that mentions a file, followed by a snippet, is no longer
+  pre-ticked as a whole-file replacement. Shell commands, program output and
+  unified diffs under a file name are skipped. A file with unsaved edits is
+  not pre-ticked.
+- Applied files keep their final line break. SEARCH/REPLACE no longer writes a
+  second byte-order mark, and works on files that are not UTF-8.
+- A README inside a plain code block is no longer cut off at its first code
+  example.
+- In a project that has a folder of its own name (`requests/` inside
+  `requests`), a reply for `requests/api.py` was written to `api.py`.
+  Absolute paths from another machine no longer become new files. `Utils.ts`
+  and `utils.ts` are two files on Linux.
+- A very large or malformed clipboard no longer freezes the editor.
+
+**Compact and Minimal formats**
+- **Stripping comments no longer changes the code.** A URL in JSX text
+  (`<p>Docs: https://example.com</p>`) lost everything after `https:`, a `/*`
+  in JSX text deleted the lines that followed, and a glob such as
+  `src/**/*.ts` was shortened. Comment-like lines inside Go raw strings, Java
+  text blocks, C#, Rust and Kotlin raw strings, Ruby heredocs and Python
+  triple-quoted strings were deleted, and template literals were trimmed.
+- Comments that change what the code means are kept: `// @ts-expect-error`,
+  `/// <reference>`, `//go:build`, `//go:embed`, `# frozen_string_literal`,
+  and lint and formatter pragmas such as `eslint-disable` and `noqa`.
+- When the stripper cannot be sure what it is looking at, the file is bundled
+  unchanged.
+
+**Secrets and ignore files**
+- **A `.gitignore` in a subfolder is honoured**, as is `.git/info/exclude`.
+  Only the ignore files in the root were read before.
+- Long ignore patterns and patterns with many wildcards are applied. They used
+  to be dropped without a word.
+- More credential files are recognised, in any letter case: `prod.env`,
+  `.dev.vars`, `service_account.json`, `client_secret_*.json`, `AuthKey.p8`,
+  `.yarnrc.yml`, `*.tfvars.json`, `token.json` and others.
+- **Copy File or Selection for AI** applied no rule at all. It now refuses a
+  credentials file, and asks before copying a file your ignore files exclude.
+- Open Tabs and Git Changes no longer follow symlinks and apply nested ignore
+  files. Bundle Errors leaves out problems reported in credential files.
+- Ignore patterns match without regard to case on Windows and macOS, as git
+  does there.
+
+**Licensing**
+- **Several windows no longer use several activation slots.** Entering a key
+  with three windows open could use three of the five slots, two of them for
+  good.
+- **Pro stays on after a restart** when a key is entered again on a machine
+  that was already activated.
+- **Deactivate License on This Machine** works when the key is no longer in
+  the settings, and clears an activation the server has already forgotten
+  instead of failing every time.
+- An activation link that carries a different key says that it will replace
+  the current one.
+
+### Changed
+- Some files that were bundled before are now left out: `token.json`,
+  `local.properties`, `.yarnrc.yml`, and anything a nested ignore file names.
+- `foo/` in an ignore file matches only a folder named `foo`, not a file
+  (git's rule).
+- In Apply AI Reply, a file name with extra words around it (other than plain
+  labels such as "Updated" or "File:") arrives unticked.
+
+### License service
+- Activating again from the same installation returns the slot it already
+  holds instead of taking a new one.
+- A refund outranks a dispute: a refunded key stays off even when a dispute on
+  the same payment is later won.
+
+### Releases
+- A tagged release runs lint, the unit tests, the license service tests and
+  the end-to-end test before anything is published, and publishes the exact
+  package those tests built. A release without an Open VSX token now fails
+  instead of quietly skipping Open VSX.
+
 ## [3.18.0] — 2026-12-04
 
 A full audit of the extension and the license service. Everything below is a
